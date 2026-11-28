@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202611271036">
+<meta name="gd-build" content="202611282347">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -7983,10 +7983,22 @@ async function vstPullState(tr) {
   if (r.state !== (tr.inst.p.state || '')) { act(() => { tr.inst.p.state = r.state; }, { live: true }); VST.open.set(tr.id, { cid: tr.inst.p.cid, state: r.state }); vstKick(); }
 }
 window.addEventListener('focus', () => { for (const id of VST.editing) { const tr = P.tracks.find(t => t.id === id); if (tr) vstPullState(tr); } });
+// opening a big sample plug-in can take a while (and commands wait for a render in progress): say so, and say when it seems stuck
+function vstWaitNote(name) {
+  toast(name + 'を起動しています…（大きい音源は数十秒かかることがあります）', 4000);
+  const t1 = setTimeout(() => toast(name + 'がまだ起動中です。音の作成中ならそれが終わるまで待っています', 6000), 15000);
+  const t2 = setTimeout(() => toast(name + 'が応答しません。ライセンス認証の画面が後ろに隠れていないか、タスクバーを確認してください。直らなければGlass DAWを再起動してください', 12000), 60000);
+  return () => { clearTimeout(t1); clearTimeout(t2); };
+}
 async function vstEdit(tr) {
   if (!vstHasPlug(tr)) return;
-  if (!(await vstEnsureOpen(tr))) { toast('プラグインを開けませんでした: ' + (VST.errs.get(tr.id) || ''), 5000); return; }
-  const r = await vstCall({ op: 'edit', id: tr.id });
+  if (!vstOk()) { toast('VSTはWindows版のGlass DAWで使えます', 4000); return; }
+  const done = vstWaitNote(tr.inst.p.name || 'プラグイン');
+  let r;
+  try {
+    if (!(await vstEnsureOpen(tr))) { done(); toast('プラグインを開けませんでした: ' + (VST.errs.get(tr.id) || ''), 6000); return; }
+    r = await vstCall({ op: 'edit', id: tr.id });
+  } finally { done(); }
   if (!r.ok) { toast(r.error === 'no editor' ? 'このプラグインには画面がありません' : 'プラグインの画面を開けませんでした: ' + r.error, 4000); return; }
   VST.editing.add(tr.id);
   toast(rtOn(tr) ? 'プラグインの画面を開きました。つまみを回すと、再生中の音がすぐ変わります' : 'プラグインの画面を開きました。音を作ったらこの画面に戻ると、曲の音に反映されます', 5000);
@@ -8242,8 +8254,12 @@ const allFx = () => [...P.master.fx, ...P.tracks.flatMap(t => t.fx)];
 async function vstFxEdit(f) {
   if (!f || !f.p.cid) return;
   const id = 'f-' + f.id;
-  if (!(await vstEnsure(id, f.p))) { toast('プラグインを開けませんでした: ' + (VST.errs.get(id) || ''), 5000); return; }
-  const r = await vstCall({ op: 'edit', id });
+  const done = vstWaitNote(f.p.name || 'プラグイン');
+  let r;
+  try {
+    if (!(await vstEnsure(id, f.p))) { done(); toast('プラグインを開けませんでした: ' + (VST.errs.get(id) || ''), 6000); return; }
+    r = await vstCall({ op: 'edit', id });
+  } finally { done(); }
   if (!r.ok) { toast(r.error === 'no editor' ? 'このプラグインには画面がありません' : 'プラグインの画面を開けませんでした: ' + r.error, 4000); return; }
   VST.editing.add(id);
   toast('プラグインの画面を開きました。つまみを回すと、再生中の音がすぐ変わります', 4500);
