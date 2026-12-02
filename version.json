@@ -1,8 +1,8 @@
 {
- "build": 202611282347,
- "sha256": "074c9cd8ac720f0e2351e0471398ba3feaf28d48fb2ba8d58d3c51cb99c46cd9",
+ "build": 202612020928,
+ "sha256": "2ef1058c1b554fc5fedc394cb4a4c47fde863bbc2b8bd8dfb1a48869ac992183",
  "shell": 2,
- "note": "VSTの画面を開くとき「起動しています…」を表示し、応答がないときは知らせるように",
+ "note": "キーを変えるとMIDIもいっしょに移調",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",

@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202611282347">
+<meta name="gd-build" content="202612020928">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -950,6 +950,7 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 .duckgrid .dstep:hover{outline:1px solid rgba(255,165,100,.6)}
 .ducktools{display:flex;gap:4px;flex-wrap:wrap}
 .ducktools .dtb{font-size:11px;padding:2px 8px;border-radius:6px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.05);color:inherit;cursor:pointer}
+#keyFollow{min-width:34px;height:30px;padding:0 6px;font-size:12px;opacity:.5;margin-left:-4px}#keyFollow.on{opacity:1;color:#fff;font-weight:700}
 </style>
 </head>
 <body>
@@ -5358,7 +5359,7 @@ function syncScaleUi() {
   const r = $('#rRoot'), m = $('#rMode');
   r.innerHTML = '<option value="none">キーなし</option>' + NOTE_NAMES.map(n => `<option value="${n}">${n}</option>`).join('');
   m.innerHTML = SCALE_NAMES.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
-  const set = () => { act(() => { P.key = r.value === 'none' ? 'none' : r.value + ':' + m.value; }, { live: true }); syncScaleUi(); R.dirty = true; };
+  const set = () => { let n = 0; act(() => { n = setSongKey(r.value === 'none' ? 'none' : r.value + ':' + m.value); }, { live: true }); keyFollowToast(n); syncScaleUi(); R.dirty = true; };
   r.onchange = e => { set(); e.target.blur(); }; m.onchange = e => { set(); e.target.blur(); };
   $('#rSnapScale').onclick = () => { act(() => { P.ssnap = !P.ssnap; }, { live: true }); syncScaleUi(); R.dirty = true; toast(P.ssnap ? 'スケール内だけ：オン（キーの外の鍵盤をしまいました。キーの外の音を使う時はもう一度押してオフに）' : 'スケール内だけ：オフ（全部の鍵盤を表示）'); };
   $('#rFixKey').onclick = () => {
@@ -11003,6 +11004,54 @@ duckGraph = function (f) {
   };
 }
 
+/* ============ key follow: changing the song key moves the MIDI notes into the new key ============ */
+// Same mode: everything shifts by the root distance (nearest way, -6..+5 semitones).
+// Different mode (e.g. major -> minor): each note keeps its scale degree (3rd stays the 3rd), notes outside the
+// old scale keep their distance from the degree below. Relative keys (C major <-> A minor) use the same notes, so nothing moves. Drum tracks and UJAM-style phrase keys (below C2 on a VST)
+// are left alone. One undo step brings back both the key and the notes.
+let KEY_FOLLOW = true; try { KEY_FOLLOW = localStorage.getItem('gdaw:keyfollow') !== '0'; } catch (e) {}
+function keyMoveFn(from, to) {
+  if (!from || !to || from === 'none' || to === 'none' || from === to) return null;
+  const [k0, m0] = from.split(':'), [k1, m1] = to.split(':'), r0 = NOTE_NAMES.indexOf(k0), r1 = NOTE_NAMES.indexOf(k1);
+  if (r0 < 0 || r1 < 0) return null;
+  const pcs = (r, S) => S.map(x => (x + r) % 12).sort((a, b) => a - b).join();
+  if (pcs(r0, SCALES[m0] || SCALES.minor) === pcs(r1, SCALES[m1] || SCALES.minor)) return null; // relative keys (C major / A minor): same notes, nothing to move
+  let d = ((r1 - r0) % 12 + 12) % 12; if (d > 5) d -= 12;
+  const S0 = SCALES[m0] || SCALES.minor, S1 = SCALES[m1] || SCALES.minor, same = S0.length === S1.length;
+  return p => {
+    const rel = ((p - r0) % 12 + 12) % 12; let q;
+    if (same) { let i = S0.length - 1; while (i > 0 && S0[i] > rel) i--; q = p - rel + S1[i] + (rel - S0[i]) + d; }
+    else { q = p + d; const relq = ((q - r1) % 12 + 12) % 12; if (!S1.includes(relq)) { let best = 0, bd = 99; for (const s of S1) for (const o of [-12, 0, 12]) { const dd = s + o - relq; if (Math.abs(dd) < Math.abs(bd) || (Math.abs(dd) === Math.abs(bd) && dd < bd)) { bd = dd; best = dd; } } q += best; } }
+    return Math.max(0, Math.min(127, q));
+  };
+}
+const keyPhraseVst = tr => isVst(tr) && /virtual\s*pianist|vogue|ujam|virtual\s*(guitarist|bassist|drummer)/i.test((tr.inst.p.name || '') + ' ' + (tr.inst.p.vendor || ''));
+// change the key (call inside act); returns how many notes moved
+function setSongKey(key) {
+  const from = P.key; P.key = key;
+  if (!KEY_FOLLOW) return 0;
+  const f = keyMoveFn(from, key); if (!f) return 0;
+  let n = 0;
+  for (const tr of P.tracks) {
+    if (tr.type !== 'midi' || !tr.inst || tr.inst.type === 'pads' || isDrumInst(tr.inst)) continue;
+    const keep = keyPhraseVst(tr);
+    for (const c of tr.clips) for (const q of c.notes || []) {
+      if (keep && q.p < 48) continue;
+      const np = f(q.p); if (np !== q.p) { q.p = np; n++; }
+    }
+  }
+  if (n && typeof VST !== 'undefined' && VST.pending) { /* rendered VST audio follows the notes on its own */ }
+  return n;
+}
+function keyFollowToast(n) { if (n) toast(n + '音を ' + keyLabel() + ' に移しました（Ctrl+Zでキーごと戻せます）', 3500); }
+(() => {
+  const sel = $('#keySel'); if (!sel) return;
+  const b = document.createElement('button'); b.id = 'keyFollow'; b.className = 'ic'; b.textContent = '♪⇄';
+  const sync = () => { b.classList.toggle('on', KEY_FOLLOW); b.title = KEY_FOLLOW ? 'キーを変えるとMIDIもいっしょに移ります（オン）。押すとオフ' : 'キーを変えてもMIDIは動きません（オフ）。押すとオン'; };
+  b.onclick = () => { KEY_FOLLOW = !KEY_FOLLOW; try { localStorage.setItem('gdaw:keyfollow', KEY_FOLLOW ? '1' : '0'); } catch (e) {} sync(); toast(KEY_FOLLOW ? 'キーを変えるとMIDIもいっしょに移ります' : 'キーを変えてもMIDIは動きません（色分けとスナップだけ変わります）'); b.blur(); };
+  sync(); sel.parentNode.after(b);
+})();
+
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
 $('#kbBtn').onclick = () => { setKb(!KB.on); $('#kbBtn').blur(); };
@@ -11059,7 +11108,7 @@ $('#fileBtn').onclick = e => { const r = e.currentTarget.getBoundingClientRect()
 // key in the top bar (BandLab shows the song key next to the tempo)
 (() => {
   const k = $('#keySel'); k.innerHTML = '<option value="none">なし</option>' + NOTE_NAMES.map(n => SCALE_NAMES.map(([v, l]) => `<option value="${n}:${v}">${n} ${l}</option>`).join('')).join('');
-  k.onchange = () => { act(() => { P.key = k.value; }, { live: true }); if (typeof syncScaleUi === 'function') syncScaleUi(); R.dirty = true; k.blur(); };
+  k.onchange = () => { let n = 0; act(() => { n = setSongKey(k.value); }, { live: true }); keyFollowToast(n); if (typeof syncScaleUi === 'function') syncScaleUi(); R.dirty = true; k.blur(); };
 })();
 // zoom slider (bottom right, like BandLab)
 function zToS(p) { return Math.round(Math.log(p / 4) / Math.log(1200 / 4) * 1000); }
