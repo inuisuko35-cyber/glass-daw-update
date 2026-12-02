@@ -1,8 +1,8 @@
 {
- "build": 202612020928,
- "sha256": "2ef1058c1b554fc5fedc394cb4a4c47fde863bbc2b8bd8dfb1a48869ac992183",
+ "build": 202612021930,
+ "sha256": "ecf26e5ec9a042e468484260645552bf0a4e15a64c04bebe34209b2da8517074",
  "shell": 2,
- "note": "キーを変えるとMIDIもいっしょに移調",
+ "note": "キーを変えるとMIDIもいっしょに移調（♪⇄でオン・オフ）",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
