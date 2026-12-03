@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612021930">
+<meta name="gd-build" content="202612030834">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8645,6 +8645,7 @@ function openKitBrowser(opts = {}) {
         else {
           nm.onclick = () => kitPreview(pack, c.cat, f);
           const put = el('button', 'kput', '置く'); put.title = '再生位置に置く'; put.onclick = () => { close(); placeKitSample(pack, c.cat, f); }; row.appendChild(put);
+          row.title = 'ダブルクリックで再生位置に置く'; row.ondblclick = ev => { if (ev.target.closest('.kput,.kplay')) return; ev.preventDefault(); close(); placeKitSample(pack, c.cat, f); };
           if (c.cat === '808s') { const k8 = el('button', 'kput', '鍵盤で弾く'); k8.title = '808をサンプラーに入れて、ベースとして弾けるトラックを作る'; k8.onclick = () => { close(); kit808Sampler(pack, c.cat, f); }; row.appendChild(k8); }
         }
         box.appendChild(row);
@@ -9719,7 +9720,7 @@ function openRhyx(opt = {}) {
     <div class="kpk rhp"></div><div class="kpk rhc"></div>
     <div class="rhopt"><input class="vq" placeholder="名前・キー・BPMで探す（例：lead、Gmin、150）"><label><input type="checkbox" class="ok1"> 曲のキーに合わせる</label><label><input type="checkbox" class="ok2"> 曲のテンポに合わせる</label></div>
     <div class="vlist"></div>
-    <p class="note">▶で試聴、「置く」で再生位置に置きます。キーとテンポはファイル名から読み取って、置くときに曲に合わせます（あとからクリップのピッチ・テンポ欄で変えられます）。</p></div>`;
+    <p class="note">▶で試聴、「置く」か行のダブルクリックで再生位置に置きます。キーとテンポはファイル名から読み取って、置くときに曲に合わせます（あとからクリップのピッチ・テンポ欄で変えられます）。</p></div>`;
   document.body.appendChild(m);
   const box = m.querySelector('.vlist'), q = m.querySelector('.vq'), pk = m.querySelector('.rhp'), ck = m.querySelector('.rhc');
   let pack = opt.pack || 'all', cat = opt.cat || null;
@@ -9752,6 +9753,8 @@ function openRhyx(opt = {}) {
         if (e.mo || e.mid) { const mb = el('button', 'kput', 'MIDI'); mb.title = 'MIDIを新しいMIDIトラックに置く（曲のキーに合わせて移調）'; mb.onclick = () => { close(); rhPlaceMidi(e); }; row.appendChild(mb); }
         if (!e.mo && /Vocals|Melodies|Strings/.test(k)) { const cb = el('button', 'kput', 'チョップ'); cb.title = '自動で切ってパッドに並べる（音程は曲のキーにそろえる）'; cb.onclick = () => { close(); rhChop(e); }; row.appendChild(cb); }
         if (!e.mo && (k === 'One Shots' || (k === 'Friend Extra' && /shot|one/i.test(e.n)))) { const kb = el('button', 'kput', '鍵盤'); kb.title = 'サンプラーに入れて鍵盤で弾けるようにする'; kb.onclick = () => { close(); rhSampler(e); }; row.appendChild(kb); }
+        row.title = e.mo ? 'ダブルクリックでMIDIを置く' : 'ダブルクリックで再生位置に置く';
+        row.ondblclick = ev => { if (ev.target.closest('.kput,.rhfav,.kplay')) return; ev.preventDefault(); close(); e.mo ? rhPlaceMidi(e) : rhPlace(e); };
         box.appendChild(row);
       }
     }
