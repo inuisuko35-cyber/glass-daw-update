@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612032000">
+<meta name="gd-build" content="202612032010">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -3928,6 +3928,13 @@ tl.addEventListener('dblclick', e => {
   if (!h.c && h.tr && h.tr.type === 'midi') {
     let c; act(() => { c = newMidiClip(h.tr, barFloor(xT(x)), 1); UI.sel = new Set([c.id]); });
     isStepTrack(h.tr) ? openSteps(h.tr, c) : openRoll(h.tr, c);
+  } else if (!h.c && h.tr && h.tr.type === 'audio' && h.tr.clips.length && !e.altKey) {
+    // an audio track that already has sounds: double-click an empty spot = put that track's sound there
+    // (the selected clip on this track, else the nearest one to the left); Alt+double-click still picks a file
+    const t = xT(x), own = h.tr.clips.filter(c => UI.sel && UI.sel.has(c.id));
+    const src = own[0] || h.tr.clips.filter(c => c.start <= t).sort((a, b) => b.start - a.start)[0] || h.tr.clips.slice().sort((a, b) => a.start - b.start)[0];
+    let at = t; if (P.snap !== 'off') { const sg = segAt(t), g = P.snap === 'bar' ? sg.num * sg.bs : sg.bs * 4 / Number(P.snap); at = sg.t0 + Math.floor((t - sg.t0) / g + 1e-6) * g; }
+    act(() => { const n = cloneClip(src); n.start = Math.max(0, at); h.tr.clips.push(n); UI.sel = new Set([n.id]); }, { live: true });
   } else if (!h.c && h.tr && h.tr.type === 'audio') { UI.importAt = { lane: h.lane, t: snapT(xT(x)) }; ensureAC(); $('#fileWav').click(); }
 });
 tl.addEventListener('pointerdown', e => {
