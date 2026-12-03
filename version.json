@@ -1,8 +1,8 @@
 {
- "build": 202612030834,
- "sha256": "8bb9befa4fb046581ac287a1bb14932dabde4157c2b6db5da587adf02ff15eca",
+ "build": 202612032000,
+ "sha256": "feb7e73f6942be2f27f709f9cfb0db53059159cc64573b6f821b51c554d0063f",
  "shell": 2,
- "note": "音源ブラウザの行をダブルクリックで置ける",
+ "note": "音源ブラウザの行をダブルクリックで置ける・キー追従",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
