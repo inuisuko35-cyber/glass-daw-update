@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612060602">
+<meta name="gd-build" content="202612060724">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -951,6 +951,9 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 .ducktools{display:flex;gap:4px;flex-wrap:wrap}
 .ducktools .dtb{font-size:11px;padding:2px 8px;border-radius:6px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.05);color:inherit;cursor:pointer}
 #keyFollow{min-width:34px;height:30px;padding:0 6px;font-size:12px;opacity:.5;margin-left:-4px}#keyFollow.on{opacity:1;color:#fff;font-weight:700}
+#focusBar{position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:29;display:flex;align-items:center;gap:10px;padding:5px 6px 5px 14px;border-radius:999px;background:#26262c;border:1px solid rgba(255,200,90,.45);box-shadow:0 6px 18px rgba(0,0,0,.45);font-size:12px;color:#ffd27a}
+#focusBar button{height:24px;padding:0 10px;font-size:12px;border-radius:999px}
+.th.focus{box-shadow:inset 3px 0 0 #ffd27a}
 </style>
 </head>
 <body>
@@ -8371,7 +8374,8 @@ setInterval(() => {
   }
   rtHealth();
   // instances whose track or effect is gone
-  const keys = new Set([...P.tracks.filter(rtOn).map(t => 'L:' + t.id), ...allFx().filter(f => f.type === 'vst').map(f => 'L:' + f.id)]);
+  const keys = new Set([...P.tracks.filter(t => rtOn(t) && !(typeof frzState === 'function' && frzState(t) === 'ok')).map(t => 'L:' + t.id), // a frozen track plays its copy: let its plug-in rest
+    ...allFx().filter(f => f.type === 'vst' && !(typeof frzState === 'function' && P.tracks.some(t => t.fx.includes(f) && frzState(t) === 'ok'))).map(f => 'L:' + f.id)]);
   for (const s of [...RT.streams.values()]) if (!s.offline && !keys.has(s.key)) {
     rtDrop(s); RT.ready.delete(s.id);
     // a track switched to 音声に固める: keep what was set in the plug-in window (e.g. VOGUE's Instrument mode lives only in its saved state)
@@ -10260,7 +10264,7 @@ for (const k of ['reverb', 'shimmer']) {
 const FRZ = new Map();          // track id -> { buf, from, len, sig }
 const FRZ_JOB = new Map();      // track id -> promise while rendering
 let FRZ_ONLY = null;            // during a freeze render: the ids the offline engine should see
-const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 'sends', 'out', 'av', 'frz', 'auto']);
+const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 'sends', 'out', 'av', 'frz', 'frzF', 'auto']);
 function frzSig(tr) {
   const o = {}; for (const k in tr) if (!FRZ_LIVE_KEYS.has(k)) o[k] = tr[k];
   const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
@@ -10508,6 +10512,66 @@ async function askKitRoot() {
     if (await askKitRoot()) { b = await kitFromRoot(path); if (b) { toast('音を読み込めました。次からはこのフォルダから自動で読みます', 4000); return b; } toast('そのフォルダには音が見つかりませんでした。展開してできた「GlassDAW」フォルダ（GlassDAW.exe があるところ）を選んでください', 8000); }
     throw e;
   }
+}; }
+
+/* ============ focus mode: touch one heavy track while everything else plays from frozen copies ============
+   On a slow PC a big song leaves no room to tweak the one track you care about. Focus freezes every other
+   track (perf.js freeze: same sound, almost no load), keeps the chosen one live, and remembers which tracks it
+   froze (tr.frzF) so that leaving focus puts them back. Tracks the user froze by hand stay frozen. */
+let FOCUS_RUN = 0;
+function focusTrack() { return P.focus ? P.tracks.find(t => t.id === P.focus) : null; }
+async function enterFocus(tr) {
+  if (!tr) return;
+  const run = ++FOCUS_RUN;
+  if (P.focus && P.focus !== tr.id) leaveFocus({ quiet: true });
+  act(() => { P.focus = tr.id; if (tr.frz) { delete tr.frz; delete tr.frzF; } }, { live: true });
+  FRZ.delete(tr.id); SRC.delete('frz:' + tr.id);
+  const todo = P.tracks.filter(t => t !== tr && (t.type === 'midi' || t.type === 'audio') && t.clips.some(c => !c.mute) && !t.mute && frzState(t) !== 'ok');
+  focusBar();
+  if (!todo.length) { toast(`「${tr.name}」だけ触れる状態です（ほかのトラックはもうフリーズ済み）`, 4000); return; }
+  for (const [k, t] of todo.entries()) {
+    if (run !== FOCUS_RUN || P.focus !== tr.id) return;
+    toast(`集中モードの準備中… ほかのトラックをフリーズしています ${k + 1}/${todo.length}（「${t.name}」）`, 60000);
+    const was = !!t.frz;
+    await freezeTrack(t, { quiet: true });
+    if (!was && t.frz) t.frzF = true;
+  }
+  if (run !== FOCUS_RUN) return;
+  renderHeads(); focusBar();
+  toast(`集中モード：「${tr.name}」以外をフリーズしました。音は同じまま、このトラックの分だけ動かしています`, 5000);
+}
+function leaveFocus({ quiet = false } = {}) {
+  FOCUS_RUN++;
+  const tr = focusTrack();
+  const back = P.tracks.filter(t => t.frzF);
+  act(() => { delete P.focus; for (const t of back) { delete t.frz; delete t.frzF; } }, { live: true });
+  for (const t of back) { FRZ.delete(t.id); SRC.delete('frz:' + t.id); }
+  focusBar();
+  if (!quiet) toast(`集中モードを終えました${back.length ? `（フリーズした${back.length}本を元に戻しました）` : ''}`, 3500);
+}
+function focusBar() {
+  let b = document.getElementById('focusBar');
+  const tr = focusTrack();
+  if (!tr) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('div'); b.id = 'focusBar'; document.body.appendChild(b); }
+  const busy = P.tracks.some(t => t.frzF && frzState(t) === 'busy') || FRZ_JOB.size > 0;
+  b.innerHTML = '';
+  const s = document.createElement('span'); s.textContent = `🎯 集中モード：${tr.name}${busy ? '（準備中…）' : ''}`; b.appendChild(s);
+  const x = document.createElement('button'); x.textContent = '終える'; x.title = '集中モードでフリーズしたトラックを元に戻します'; x.onclick = () => leaveFocus(); b.appendChild(x);
+}
+function focusMenuItems(tr) {
+  if (!(tr.type === 'midi' || tr.type === 'audio')) return [];
+  return P.focus === tr.id
+    ? [{ l: '🎯 集中モードを終える', on: () => leaveFocus() }]
+    : [{ l: '🎯 このトラックだけ触る（ほかを全部フリーズ）', on: () => enterFocus(tr) }];
+}
+{ const _fm = freezeMenuItems; freezeMenuItems = function (tr) { return [...focusMenuItems(tr), ..._fm(tr)]; }; }
+// hand-freezing or unfreezing a track takes it out of focus's bookkeeping
+{ const _uf = unfreezeTrack; unfreezeTrack = function (tr) { delete tr.frzF; return _uf(tr); }; }
+{ const _rh = renderHeads; renderHeads = function () {
+  _rh(); focusBar();
+  const tr = focusTrack(); if (!tr) return;
+  const h = headList.querySelector(`.th[data-id="${tr.id}"]`); if (h) h.classList.add('focus');
 }; }
 
 /* ============ singing synths that live in a VST (VoiSona and the like) ============ */

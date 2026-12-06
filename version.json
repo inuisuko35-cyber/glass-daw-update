@@ -1,8 +1,8 @@
 {
- "build": 202612060602,
- "sha256": "172b4d61cd4b79d4d90a04c57383ca4f2aa2e0c5ee81dd653da8170e9c8ead7b",
+ "build": 202612060724,
+ "sha256": "969ec3f87916526a4da16670c499e56951b03f82dad90ec2bdc24e63d8a67bfc",
  "shell": 2,
- "note": "VOGUEなどを「音声に固める」に切り替えたとき、プラグイン画面で変えた設定（Instrumentモードなど）が戻ってしまう問題を修正",
+ "note": "集中モード：トラック名を右クリック→「このトラックだけ触る」で、ほかのトラックを全部フリーズして軽くする",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
