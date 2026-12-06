@@ -1,8 +1,8 @@
 {
- "build": 202612061520,
- "sha256": "7ef4d842dc89bcce16655eefd8ec9e3784de42286151743e98a63ff21d515c62",
+ "build": 202612061546,
+ "sha256": "faeb3b68da9663c52dd9508c7db86f33c827f9751eef5fb00acc165e25626c1a",
  "shell": 2,
- "note": "書き出しのプツプツ・途切れを修正（VSTの音を待つタイミングがずれて、ブロックが抜けていた）",
+ "note": "自動フリーズを最初はオフにした（上の❄ボタンでオン）",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
