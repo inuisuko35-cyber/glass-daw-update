@@ -1,8 +1,8 @@
 {
- "build": 202612060918,
- "sha256": "a129e285fbd68368466809755aedb6b6eac176eb014b9015d2bf4bcc4dea3bfc",
+ "build": 202612060929,
+ "sha256": "eadb71bc7d8c4dda50b3db94634bf9cd2d95e0c1c3b0e45663b02c546a30cd21",
  "shell": 2,
- "note": "集中モード：フリーズ中に音が大きくなる問題を修正、エフェクトのない音声トラックは固めずに飛ばす",
+ "note": "フリーズの準備中に書き出すと、一部のトラックしか入らないことがある問題を修正",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
