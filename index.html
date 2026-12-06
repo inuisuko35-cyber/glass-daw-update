@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612060918">
+<meta name="gd-build" content="202612060929">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -10347,9 +10347,9 @@ function frzStandIn(tr, f) {
   return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto,
     clips: [{ id, src: id, name: tr.name, start: f.from, offset: 0, len: f.len, gain: 0, fi: 0, fo: 0, rev: false }] };
 }
-// the track list the engine should use right now (null = use P.tracks as it is)
-function frzView(ctx) {
-  const only = FRZ_ONLY && ctx && typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext ? FRZ_ONLY : null;
+// the track list the engine should use right now (null = use P.tracks as it is). `only` is set only for the freeze
+// render's own graph (recognised by its toMaster set), so an export or meter running meanwhile still hears the whole song
+function frzView(ctx, only) {
   let any = !!only; if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
   if (!any) return null;
   const out = [];
@@ -10359,12 +10359,13 @@ function frzView(ctx) {
   }
   return out;
 }
-function frzWith(ctx, fn) {
-  const v = frzView(ctx); if (!v) return fn();
-  const keep = P.tracks; P.tracks = v; try { return fn(); } finally { P.tracks = keep; }
-}
-{ const _bg = buildGraph; buildGraph = function (ctx, opt) { return frzWith(ctx, () => _bg(ctx, opt)); }; }
-{ const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWith(ctx, () => _sa(ctx, G, from, to, when, out)); }; }
+function frzWithV(v, fn) { if (!v) return fn(); const keep = P.tracks; P.tracks = v; try { return fn(); } finally { P.tracks = keep; } }
+function frzWith(ctx, fn) { return frzWithV(frzView(ctx), fn); }
+{ const _bg = buildGraph; buildGraph = function (ctx, opt) {
+  const only = FRZ_ONLY && opt && opt.toMaster && opt.toMaster === FRZ_ONLY.key ? FRZ_ONLY.view : null;
+  const v = frzView(ctx, only), G = frzWithV(v, () => _bg(ctx, opt)); if (G && only) G.frzOnly = only; return G;
+}; }
+{ const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWithV(frzView(ctx, G && G.frzOnly), () => _sa(ctx, G, from, to, when, out)); }; }
 { const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzState(t)[0]).join(''); }; }
 
 async function freezeTrack(tr, { quiet = false } = {}) {
@@ -10384,9 +10385,9 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
     for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
     let buf;
-    FRZ_ONLY = view;
+    const key = new Set([tr.id]); FRZ_ONLY = { key, view };
     try {
-      buf = await renderOffline({ from, to, tail, mix: false, toMaster: new Set([tr.id]), masterFx: false, sr: ac.sampleRate });
+      buf = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
     } finally { FRZ_ONLY = null; }
     let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
