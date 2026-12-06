@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612061429">
+<meta name="gd-build" content="202612061520">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1810,7 +1810,7 @@ class Grain extends AudioWorkletProcessor{
 registerProcessor('gd-grain',Grain);
 class VstIO extends AudioWorkletProcessor{
   constructor(o){super();const p=(o&&o.processorOptions)||{};this.B=p.block||512;this.lat=p.lat||2048;this.hasIn=!!p.hasIn;this.N=1<<16;
-    this.rL=new Float32Array(this.N);this.rR=new Float32Array(this.N);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B);this.fill=0;this.f0=0;this.next=0;
+    this.rL=new Float32Array(this.N);this.rR=new Float32Array(this.N);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B);this.fill=0;this.f0=-1;this.next=0;
     // direct mode: a port straight to the app's main process. Notes, the transport and automation arrive ahead of time
     // from the page; every block then goes out and comes back without passing the page's (busy) main thread
     this.vp=null;this.q=[];this.pass=[];this.playing=false;this.pos=0;this.bpm=120;this.au=[];this.st={t:'st',sent:0,got:0,late:0,skip:0,bad:0,fail:0};this.okSeen=false;this.stAt=0;
@@ -1839,14 +1839,18 @@ class VstIO extends AudioWorkletProcessor{
     const prm=[];for(const a of this.au)if(a.pts&&a.pts.length)prm.push([a.pid,this.auAt(a.pts,song)]);
     m.ev=ev;m.prm=prm;m.song=song;m.bpm=this.bpm;m.playing=this.playing;st.sent++;
     if(m.L)this.vp.postMessage(m,[m.L.buffer,m.R.buffer]);else this.vp.postMessage(m);return true}
+  flush(){const m={t:'in',f:this.f0,n:this.B};
+    if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)&&this.hasIn){this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}}
+    else if(this.hasIn){m.L=this.bL;m.R=this.bR;this.port.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}else this.port.postMessage(m)}
   process(ins,outs){const o=outs[0],i=ins[0],n=o[0].length,f=currentFrame;
-    if(this.fill===0)this.f0=f;
-    if(this.hasIn&&i&&i.length){this.bL.set(i[0],this.fill);this.bR.set(i[1]||i[0],this.fill)}else{this.bL.fill(0,this.fill,this.fill+n);this.bR.fill(0,this.fill,this.fill+n)}
-    this.fill+=n;
-    if(this.fill>=this.B){const m={t:'in',f:this.f0,n:this.B};
-      if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)&&this.hasIn){this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}}
-      else if(this.hasIn){m.L=this.bL;m.R=this.bR;this.port.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}else this.port.postMessage(m);
-      this.fill=0}
+    // blocks sit on a fixed grid of the context's frames (k*B .. (k+1)*B), whatever frame processing started at and even if
+    // a render quantum was skipped: an export pauses at exactly those frames to wait for the plug-in, so they must line up
+    const blk=f-(f%this.B);
+    if(blk!==this.f0){if(this.fill>0&&this.f0<blk){this.bL.fill(0,this.fill);this.bR.fill(0,this.fill);this.flush()}this.f0=blk;this.fill=0}
+    const off=f-blk;if(off>this.fill){this.bL.fill(0,this.fill,off);this.bR.fill(0,this.fill,off)}
+    if(this.hasIn&&i&&i.length){this.bL.set(i[0],off);this.bR.set(i[1]||i[0],off)}else{this.bL.fill(0,off,off+n);this.bR.fill(0,off,off+n)}
+    this.fill=off+n;
+    if(this.fill>=this.B){this.flush();this.f0=blk+this.B;this.fill=0}
     if(this.vp&&f-this.stAt>sampleRate/2){this.stAt=f;this.port.postMessage(this.st)}
     const M=this.N-1,oR=o[1]||o[0];for(let s=0;s<n;s++){const j=(f+s)&M;o[0][s]=this.rL[j];oR[s]=this.rR[j];this.rL[j]=0;this.rR[j]=0}
     this.next=f+n;return true}}
@@ -2403,7 +2407,9 @@ function setPos(t) { UI.pos = Math.max(0, t); if (T.playing) play(); UI.dirty = 
 const OFF_SUS = new WeakMap();
 function offAt(oc, t, fn) {
   let m = OFF_SUS.get(oc); if (!m) OFF_SUS.set(oc, m = new Map());
-  const f = Math.floor(t * oc.sampleRate / 128) * 128; if (f <= 0 || f >= oc.length) return false;
+  // the epsilon: t is often F / sampleRate, and t * sampleRate can come back as F - 0.0000001, which used to pause one
+  // render quantum early (an export then waited for a plug-in block that was not finished yet, gave up and left a gap)
+  const f = Math.floor(t * oc.sampleRate / 128 + 1e-6) * 128; if (f <= 0 || f >= oc.length) return false;
   if (m.has(f)) { m.get(f).push(fn); return true; }
   const L = [fn]; m.set(f, L);
   oc.suspend(f / oc.sampleRate).then(async () => { m.delete(f); for (const g of L) { try { await g(); } catch (e) { console.error(e); } } oc.resume(); }, () => m.delete(f));
@@ -8206,7 +8212,7 @@ const isLiveCtx = ctx => typeof ac !== 'undefined' && ctx === ac;
 
 if (rtAvail()) window.desktop.onVstAudio(o => {
   const h = String(o.k).lastIndexOf('#'), s = RT.streams.get(String(o.k).slice(0, h)); if (!s || s.gen !== Number(String(o.k).slice(h + 1))) return; // a reply for a replaced node
-  s.got++; if (o.ok === false && s.started) s.fail++; if (o.bad) s.bad++;
+  s.got++; if (o.ok === false && s.started) s.fail++; if (o.bad) s.bad++; if (s.offline && o.ok === false) s.offFail = (s.offFail || 0) + 1; // an export block the helper did not process
   try { s.node.port.postMessage({ t: 'out', f: o.f, L: o.L, R: o.R, ack: s.offline }, [o.L.buffer, o.R.buffer]); }
   catch (e) { s.node.port.postMessage({ t: 'out', f: o.f, L: o.L, R: o.R, ack: s.offline }); }
 });
@@ -8530,7 +8536,10 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   let F = B;
   const next = () => { if (F >= total) return; const at = F / sr; F += B; offAt(oc, at, async () => {
     const need = Math.round(at * sr) / B;
-    for (let g = 0; g < 500 && streams.some(s => s.sent < need); g++) await new Promise(r => setTimeout(r, 2));
+    // wait for every plug-in's block to be handed over (it comes through this page's busy main thread). This used to give
+    // up after 1 s, and a block that was not sent became a gap in the export: now it waits as long as it takes
+    for (let g = 0; g < 15000 && streams.some(s => s.sent < need); g++) await new Promise(r => setTimeout(r, 2));
+    for (const s of streams) if (s.sent < need) s.offFail = (s.offFail || 0) + 1; // still missing after 30 s: the export is redone
     await wait(); if (F % (B * 64) === 0) libStatus(`VSTを通して書き出し中… ${Math.round(100 * at * sr / total)}%`);
     next();
   }); };
@@ -8539,6 +8548,7 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   try { out = await oc.startRendering(); }
   finally {
     libStatus('');
+    RT.lastOffFail = streams.reduce((n, s) => n + (s.offFail || 0), 0);
     for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); }
   }
   if (!latF) return out;
@@ -10375,7 +10385,9 @@ function frzStandIn(tr, f) {
 }
 // the track list the engine should use right now (null = use P.tracks as it is). `only` is set only for the freeze
 // render's own graph (recognised by its toMaster set), so an export or meter running meanwhile still hears the whole song
+let FRZ_BYPASS = false; // an export: every track is rendered fresh, never from a frozen copy
 function frzView(ctx, only) {
+  if (FRZ_BYPASS && !only && ctx && typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) return null;
   let any = !!only; if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
   if (!any) return null;
   const out = [];
@@ -10765,6 +10777,28 @@ function afBar() {
   _rh(); afBar();
   for (const t of P.tracks) { if (!t.frzA) continue; const b = headList.querySelector(`.th[data-id="${t.id}"] .frzb`); if (b) b.title = '自動フリーズ中：触っていないので固めた音で鳴らしています（軽い）。いじるとすぐ元に戻ります'; }
 }; }
+// one offline render at a time: an export, a freeze and the load meter all open their real-time VST instances under
+// the same names ('O:' + track), so two at once fed one plug-in from both and the export came out choppy with gaps
+let OFF_LOCK = Promise.resolve(), OFF_BUSY = 0;
+function offLocked(fn) { const run = OFF_LOCK.then(() => { OFF_BUSY++; return fn(); }).finally(() => { OFF_BUSY--; }); OFF_LOCK = run.catch(() => {}); return run; }
+// an export (the export window is open): render every track fresh instead of from frozen copies, pause the live audio so
+// the real-time plug-ins stop working alongside it, and if the helper failed any plug-in block, render the whole thing again
+{ const _ro = renderOffline; renderOffline = function (o) { return offLocked(async () => {
+  const ex = document.getElementById('exportModal'), isExport = !!(ex && !ex.hidden) && !(FRZ_ONLY && o.toMaster === FRZ_ONLY.key);
+  if (!isExport) return _ro(o);
+  const wasRunning = ac && ac.state === 'running';
+  FRZ_BYPASS = true; if (wasRunning) { try { await ac.suspend(); } catch (e) {} }
+  try {
+    for (let k = 0; ; k++) {
+      RT.lastOffFail = 0; const buf = await _ro(o);
+      if (!RT.lastOffFail || k >= 2) { if (RT.lastOffFail) toast('VSTの音の一部が作れなかった可能性があります。書き出したファイルを確認してください', 8000); return buf; }
+      libStatus('VSTの音が一部抜けたので、もう一度書き出しています…');
+    }
+  } finally { FRZ_BYPASS = false; if (wasRunning) { try { await ac.resume(); } catch (e) {} } }
+}); }; }
+{ const _mt = measureTrackLoad; measureTrackLoad = function (tr, from, secs) { return offLocked(() => _mt(tr, from, secs)); }; }
+// and auto-freeze waits while an export is set up or running
+{ const _af = afStep; afStep = function () { const ex = document.getElementById('exportModal'); if (OFF_BUSY || (ex && !ex.hidden)) return Promise.resolve(); return _af(); }; }
 
 /* ============ singing synths that live in a VST (VoiSona and the like) ============ */
 // 1. MusicXML for the vocal export (VoiSona, NEUTRINO and Synthesizer V read lyrics from it)
