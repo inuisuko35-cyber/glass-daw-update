@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612032010">
+<meta name="gd-build" content="202612060602">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8026,7 +8026,9 @@ async function vstRender(tr, c, key) {
   if (!(await vstEnsureOpen(tr))) return null;
   const notes = vstNotes(tr, c), secs = c.len + (tr.inst.p.tail ?? 2);
   if (!notes.length) return 'empty';
-  const r = await vstCall({ op: 'render', id: tr.id, sr: DEC_SR, bpm: 60 / cbs(c), notes, secs });
+  const ro = { op: 'render', id: tr.id, sr: DEC_SR, bpm: 60 / cbs(c), notes, secs };
+  let r = await vstCall(ro);
+  if (!r.ok && r.error === 'streaming' && !rtOn(tr)) { await vstCall({ op: 'unstream', id: tr.id }); r = await vstCall(ro); } // just switched from リアルタイム
   if (!r.ok) { VST.errs.set(tr.id, r.error); return null; }
   decodeCtx = decodeCtx || new OfflineAudioContext(2, DEC_SR, DEC_SR);
   return decodeCtx.decodeAudioData(r.wav.buffer.slice(r.wav.byteOffset, r.wav.byteOffset + r.wav.byteLength));
@@ -8128,7 +8130,7 @@ function addVstTrack() {
   sels.insertBefore(info, sels.firstChild);
   const ed = el('button', 'pri wide', 'プラグインの画面を開く'); ed.disabled = !p.cid || !vstOk(); ed.onclick = () => vstEdit(tr); sels.insertBefore(ed, info.nextSibling);
   const ch = el('button', 'wide', p.cid ? '別のVSTに変える…' : 'VSTを選ぶ…'); ch.onclick = () => vstPicker(it => vstSetPlugin(tr, it)); sels.insertBefore(ch, ed.nextSibling);
-  const rt = selectCtl('鳴らし方', [['rt', 'リアルタイム（つまみがすぐ反映）'], ['bake', '音声に固める（重いとき・安定）']], p.rt === false ? 'bake' : 'rt', v => { act(() => { tr.inst.p.rt = v === 'rt'; }); });
+  const rt = selectCtl('鳴らし方', [['rt', 'リアルタイム（つまみがすぐ反映）'], ['bake', '音声に固める（重いとき・安定）']], p.rt === false ? 'bake' : 'rt', async v => { await vstPullState(tr); act(() => { tr.inst.p.rt = v === 'rt'; }); });
   sels.insertBefore(rt, ch.nextSibling);
   if (!rtOn(tr)) { const rf = el('button', 'wide', '音を作り直す'); rf.title = 'プラグインの画面で音を変えたのに反映されないときに'; rf.onclick = async () => { await vstPullState(tr); for (const cl of tr.clips) if (cl.notes) VST.bufs.delete(vstKey(tr, cl)); vstKick(); }; sels.insertBefore(rf, rt.nextSibling); }
   return c;
@@ -8370,7 +8372,14 @@ setInterval(() => {
   rtHealth();
   // instances whose track or effect is gone
   const keys = new Set([...P.tracks.filter(rtOn).map(t => 'L:' + t.id), ...allFx().filter(f => f.type === 'vst').map(f => 'L:' + f.id)]);
-  for (const s of [...RT.streams.values()]) if (!s.offline && !keys.has(s.key)) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); }
+  for (const s of [...RT.streams.values()]) if (!s.offline && !keys.has(s.key)) {
+    rtDrop(s); RT.ready.delete(s.id);
+    // a track switched to 音声に固める: keep what was set in the plug-in window (e.g. VOGUE's Instrument mode lives only in its saved state)
+    // before it stops streaming, or the baked sound would come from the old state
+    const tr = P.tracks.find(t => t.id === s.id);
+    if (tr && vstHasPlug(tr)) vstPullState(tr).finally(() => { if (!RT.streams.has(s.key)) vstCall({ op: 'unstream', id: s.id }).then(vstKick); }); // stays open for baking
+    else { VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); }
+  }
 }, 700);
 
 // watch the live plug-ins: blocks that came back too late or had to be skipped mean the PC is not keeping up.
