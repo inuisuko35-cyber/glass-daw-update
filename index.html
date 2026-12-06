@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612061546">
+<meta name="gd-build" content="202612061939">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -10401,7 +10401,11 @@ function frzWithV(v, fn) { if (!v) return fn(); const keep = P.tracks; P.tracks 
 function frzWith(ctx, fn) { return frzWithV(frzView(ctx), fn); }
 { const _bg = buildGraph; buildGraph = function (ctx, opt) {
   const only = FRZ_ONLY && opt && opt.toMaster && opt.toMaster === FRZ_ONLY.key ? FRZ_ONLY.view : null;
-  const v = frzView(ctx, only), G = frzWithV(v, () => _bg(ctx, opt)); if (G && only) G.frzOnly = only; return G;
+  const v = frzView(ctx, only), G = frzWithV(v, () => _bg(ctx, opt));
+  // a freeze is the track before the master: the master fader is applied again when the frozen copy plays
+  // (it used to be baked in as well, so with the master at -1 dB a frozen track came out 1 dB quieter)
+  if (G && only) { G.frzOnly = only; G.master.fader.gain.value = 1; }
+  return G;
 }; }
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWithV(frzView(ctx, G && G.frzOnly), () => _sa(ctx, G, from, to, when, out)); }; }
 { const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzState(t)[0]).join(''); }; }
@@ -11360,6 +11364,145 @@ function keyFollowToast(n) { if (n) toast(n + '音を ' + keyLabel() + ' に移�
   b.onclick = () => { KEY_FOLLOW = !KEY_FOLLOW; try { localStorage.setItem('gdaw:keyfollow', KEY_FOLLOW ? '1' : '0'); } catch (e) {} sync(); toast(KEY_FOLLOW ? 'キーを変えるとMIDIもいっしょに移ります' : 'キーを変えてもMIDIは動きません（色分けとスナップだけ変わります）'); b.blur(); };
   sync(); sel.parentNode.after(b);
 })();
+
+/* ============ native engine (gd-engine, Rust): the song as a plan it can play ============ */
+// The native engine mixes the song itself: clips, faders, pans, sends, groups, volume / pan automation, and plug-ins
+// hosted in the same process. Anything it cannot do yet (built-in instruments and effects) is rendered here first and
+// handed over as that track's "stem" (its sound before the fader, the same thing a freeze makes).
+const NAT = { plugs: new Map() };
+// why a track cannot be played by the native engine as it is ('' = it can)
+function natWhy(tr) {
+  if (tr.type === 'lyric') return '';
+  const fxBad = (tr.fx || []).find(f => f.on && f.type !== 'vst');
+  if (fxBad) return '内蔵エフェクト（' + ((FX[fxBad.type] && FX[fxBad.type].n) || fxBad.type) + '）';
+  if (Object.keys(tr.auto || {}).some(k => k !== 'vol' && k !== 'pan' && tr.auto[k] && tr.auto[k].length)) return 'エフェクトのオートメーション';
+  if (tr.type === 'bus') return '';
+  if (typeof ambRoom === 'function' && ambRoom(tr) > 0.001) return '楽器のルーム';
+  if (tr.type === 'midi') {
+    if (!(tr.inst && tr.inst.type === 'vst')) return '内蔵の楽器';
+    if (tr.arp && tr.arp.on) return 'アルペジエーター';
+    return '';
+  }
+  for (const c of tr.clips) {
+    if (c.mute || c.notes) continue;
+    if (typeof hasCfx === 'function' && hasCfx(c)) return 'クリップのリバーブ・ディレイ';
+    if ((c.lp && c.lp < 19000) || (c.hp && c.hp > 25)) return 'クリップのフィルター';
+    if (c.ts > 0) return 'テープストップ';
+  }
+  return '';
+}
+function natPlugId(key) { if (!NAT.plugs.has(key)) NAT.plugs.set(key, NAT.plugs.size + 1); return NAT.plugs.get(key); }
+// the plan: plain data plus the audio buffers it names. stems: track id -> { buf, from } (the track before its fader)
+function nativePlan({ sr, tracks = P.tracks, stems = new Map() } = {}) {
+  const bufIds = new Map(), bufs = [];
+  const bufId = b => { if (!bufIds.has(b)) { const id = 'b' + bufIds.size; bufIds.set(b, id); bufs.push([id, b]); } return bufIds.get(b); };
+  const plugs = [];
+  const plug = (key, p) => { const n = natPlugId(key); plugs.push({ n, key, path: p.path, cid: p.cid, state: p.state || '' }); return n; };
+  const vstFx = (owner, list) => list.filter(f => f.on && f.type === 'vst' && f.p && f.p.cid).map(f => ({ plug: plug('fx:' + f.id, f.p) }));
+  const pts = a => a && a.length ? a.map(p => [p.t, p.v]) : null;
+  const out = [];
+  for (const tr of tracks) {
+    if (tr.type === 'lyric') continue;
+    const va = autoPts(tr, 'vol'), pa = autoPts(tr, 'pan');
+    const t = { id: tr.id, kind: tr.type === 'bus' ? 'bus' : tr.type === 'midi' ? 'midi' : 'audio', g: trackGain(tr), pan: tr.pan || 0,
+      autoVol: pts(va), autoPan: pts(pa), out: groupOf(tr) ? tr.out : null,
+      sends: tr.type === 'bus' ? [] : Object.entries(tr.sends || {}).filter(([, db]) => db > -60), clips: [], notes: [], fx: [] };
+    if (stems.has(tr.id)) { const st = stems.get(tr.id); t.clips.push({ src: bufId(st.buf), start: st.from, len: st.buf.duration, base: 0, gain: 0, fi: 0, fo: 0 }); }
+    else {
+      t.fx = vstFx(tr, tr.fx || []);
+      if (tr.type === 'midi' && tr.inst && tr.inst.type === 'vst') {
+        t.inst = { plug: plug('inst:' + tr.id, tr.inst.p), vol: tr.inst.p.vol || 0 };
+        for (const c of tr.clips) { if (!c.notes || c.mute) continue; for (const [nt, d, p, v] of vstNotes(tr, c)) t.notes.push([c.start + nt, d, p, v]); }
+      } else if (tr.type !== 'bus') {
+        for (const c of tr.clips) {
+          if (c.notes || c.mute) continue;
+          const s = SRC.get(c.src); if (!s || !s.buf) continue;
+          const b = clipBuf(c, s); if (!b) continue;
+          t.clips.push({ src: bufId(b), start: c.start, len: c.len, base: c.rev ? b.duration - c.offset - c.len : c.offset, gain: c.gain || 0, fi: c.fi || 0, fo: c.fo || 0 });
+        }
+      }
+    }
+    out.push(t);
+  }
+  const tempo = tmap().map(x => [x.t0, x.bpm]);
+  const plan = { sr, tempo, master: { g: db2g(P.master.vol), fx: vstFx(null, P.master.fx || []) }, tracks: out, plugs,
+    sources: bufs.map(([id, b]) => ({ id, path: id + '.f32', ch: b.numberOfChannels, sr: b.sampleRate })) };
+  return { plan, bufs };
+}
+// a buffer as the engine reads it: raw float32, planar
+function natBufBytes(b) {
+  const n = b.length, o = new Float32Array(n * b.numberOfChannels);
+  for (let c = 0; c < b.numberOfChannels; c++) o.set(b.getChannelData(c), c * n);
+  return new Uint8Array(o.buffer);
+}
+
+/* ---- export through the native engine (opt-in while it is new: localStorage gdaw:native = 1) ---- */
+const natOn = () => { try { return localStorage.getItem('gdaw:native') === '1'; } catch (e) { return false; } };
+const natAvail = () => typeof rtAvail === 'function' && rtAvail();
+// what keeps the whole song from going through the engine (tracks are fine: they come as stems; buses and the master are not)
+function natSongWhy() {
+  const bad = (P.master.fx || []).find(f => f.on && f.type !== 'vst'); if (bad) return 'マスターの内蔵エフェクト（' + ((FX[bad.type] && FX[bad.type].n) || bad.type) + '）';
+  for (const t of P.tracks) if (t.type === 'bus') { const w = natWhy(t); if (w) return 'バス「' + t.name + '」の' + w; }
+  return '';
+}
+// one track before its fader, rendered by the page (what a freeze makes): neutral fader, centred, unmuted, no sends
+async function natStem(tr, from, to, sr) {
+  const keys = new Set(tr.fx.map(f => f.p && f.p.key).filter(Boolean));
+  const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
+  const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
+  for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
+  const key = new Set([tr.id]); FRZ_ONLY = { key, view };
+  try { return { buf: await NAT.ro({ from, to, tail: 0, mix: false, toMaster: key, masterFx: false, sr }), from }; }
+  finally { FRZ_ONLY = null; }
+}
+function natWavBuf(bytes) { // 32-bit float stereo WAV from the helper
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const sr = v.getUint32(24, true), n = Math.floor(v.getUint32(40, true) / 8), o = new AudioBuffer({ length: Math.max(1, n), numberOfChannels: 2, sampleRate: sr });
+  const L = o.getChannelData(0), R = o.getChannelData(1);
+  if ((b.byteOffset + 44) % 4 === 0) { const f = new Float32Array(b.buffer, b.byteOffset + 44, n * 2); for (let i = 0; i < n; i++) { L[i] = f[2 * i]; R[i] = f[2 * i + 1]; } }
+  else for (let i = 0; i < n; i++) { L[i] = v.getFloat32(44 + 8 * i, true); R[i] = v.getFloat32(48 + 8 * i, true); }
+  return o;
+}
+async function nativeRender({ from, to, tail = 0, sr }) {
+  const why = natSongWhy(); if (why) throw new Error(why + 'はまだ新しいエンジンで扱えません');
+  await ensureLibs(); await ensureDerivedAll();
+  // the settings of plug-in windows that are open go into the song first
+  for (const t of P.tracks) { if (vstHasPlug(t)) await vstPullState(t); for (const f of t.fx || []) if (f.type === 'vst') await vstFxPull(f); }
+  for (const f of P.master.fx || []) if (f.type === 'vst') await vstFxPull(f);
+  const stems = new Map();
+  for (const tr of P.tracks) {
+    if (tr.type === 'bus' || tr.type === 'lyric' || !natWhy(tr) || !tr.clips.some(c => !c.mute)) continue;
+    libStatus('新しいエンジン：「' + tr.name + '」（' + natWhy(tr) + '）を先に計算しています…');
+    stems.set(tr.id, await natStem(tr, from, to + tail, sr));
+  }
+  const { plan, bufs } = nativePlan({ sr, stems });
+  const plugs = {};
+  for (const p of plan.plugs) { const id = 'n-' + p.n; if (!(await vstEnsure(id, p))) throw new Error('VSTを開けませんでした（' + (VST.errs.get(id) || '') + '）'); plugs[p.n] = id; }
+  libStatus('新しいエンジン：書き出しの準備中…');
+  let r = await vstCall({ op: 'eng', cmd: 'load', plan: JSON.stringify(plan), files: bufs.map(([id, b]) => [id + '.f32', natBufBytes(b)]), sr, offline: true, plugs });
+  if (!r.ok) throw new Error(r.error);
+  r = await vstCall({ op: 'eng', cmd: 'render', from, to: to + tail }); if (!r.ok) throw new Error(r.error);
+  let st;
+  for (;;) {
+    await new Promise(res => setTimeout(res, 150));
+    r = await vstCall({ op: 'eng', cmd: 'status' }); if (!r.ok) throw new Error(r.error); st = r.o;
+    if (st.state !== 1) break;
+    libStatus(`新しいエンジンで書き出し中… ${Math.round(st.prog * 100)}%`);
+  }
+  libStatus('');
+  if (st.state !== 2) throw new Error(st.err || 'failed');
+  if (st.fails) throw new Error('VSTが ' + st.fails + ' ブロック処理できませんでした');
+  r = await vstCall({ op: 'eng', cmd: 'result' }); if (!r.ok) throw new Error(r.error);
+  vstCall({ op: 'eng', cmd: 'unload' });
+  return natWavBuf(r.wav);
+}
+// a full-mix export goes through the engine when it is switched on; anything wrong and the old path makes the file instead
+{ const _ro = renderOffline; NAT.ro = _ro; renderOffline = async function (o) {
+  const ex = document.getElementById('exportModal'), isMix = !!(ex && !ex.hidden) && o.mix !== false && !o.toMaster && o.masterFx !== false && !FRZ_ONLY;
+  if (!isMix || !natOn() || !natAvail()) return _ro(o);
+  try { const t0 = performance.now(); const b = await nativeRender(o); console.log('native export', ((performance.now() - t0) / 1000).toFixed(1) + ' s'); return b; }
+  catch (e) { console.warn('native export', e); libStatus(''); toast('新しいエンジンでは書き出せなかったので、今までの方法で書き出します（' + e.message + '）', 7000); return _ro(o); }
+}; }
 
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
