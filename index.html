@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612060724">
+<meta name="gd-build" content="202612060741">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1808,19 +1808,43 @@ registerProcessor('gd-grain',Grain);
 class VstIO extends AudioWorkletProcessor{
   constructor(o){super();const p=(o&&o.processorOptions)||{};this.B=p.block||512;this.lat=p.lat||2048;this.hasIn=!!p.hasIn;this.N=1<<16;
     this.rL=new Float32Array(this.N);this.rR=new Float32Array(this.N);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B);this.fill=0;this.f0=0;this.next=0;
-    this.port.onmessage=e=>{const d=e.data;if(d.t!=='out')return;const s=d.f+this.lat,M=this.N-1;let bad=0;
-      if(s<this.next&&!d.ack)this.port.postMessage({t:'late',by:this.next-s});
-      for(let k=0;k<d.L.length;k++){const fr=s+k;if(fr<this.next||fr>=this.next+this.N)continue;const j=fr&M;let a=d.L[k],b=d.R[k];
-        if(!(a>-16&&a<16)){a=0;bad=1}if(!(b>-16&&b<16)){b=0;bad=1}this.rL[j]=a;this.rR[j]=b}
-      if(bad)this.port.postMessage({t:'bad'});
-      if(d.ack)this.port.postMessage({t:'ack',f:d.f})}}
+    // direct mode: a port straight to the app's main process. Notes, the transport and automation arrive ahead of time
+    // from the page; every block then goes out and comes back without passing the page's (busy) main thread
+    this.vp=null;this.q=[];this.pass=[];this.playing=false;this.pos=0;this.bpm=120;this.au=[];this.st={t:'st',sent:0,got:0,late:0,skip:0,bad:0,fail:0};this.okSeen=false;this.stAt=0;
+    this.port.onmessage=e=>{const d=e.data;
+      if(d.t==='out')this.out(d,false);
+      else if(d.t==='port'){this.vp=d.port;this.vp.onmessage=x=>this.out(x.data,true);if(this.vp.start)this.vp.start()}
+      else if(d.t==='ev'){for(const x of d.l)this.q.push(x);this.q.sort((a,b)=>a[0]-b[0])}
+      else if(d.t==='clr'){this.q.length=0}
+      else if(d.t==='tp'){if(d.playing){this.playing=true;this.pass.push([d.at,d.pass]);if(this.pass.length>8)this.pass.shift()}else{this.playing=false;this.pass.length=0;this.pos=d.pos||0}if(d.bpm)this.bpm=d.bpm}
+      else if(d.t==='bpm'){this.bpm=d.v}
+      else if(d.t==='au'){this.au=d.l||[]}
+      else if(d.t==='bye'){if(this.vp){try{this.vp.close()}catch(x){}this.vp=null}}}}
+  out(d,direct){const s=d.f+this.lat,M=this.N-1;let bad=0;
+    if(direct){this.st.got++;if(d.ok===false){if(this.okSeen)this.st.fail++}else this.okSeen=true;if(d.bad)this.st.bad++}
+    if(s<this.next&&!d.ack){if(direct)this.st.late++;else this.port.postMessage({t:'late',by:this.next-s})}
+    for(let k=0;k<d.L.length;k++){const fr=s+k;if(fr<this.next||fr>=this.next+this.N)continue;const j=fr&M;let a=d.L[k],b=d.R[k];
+      if(!(a>-16&&a<16)){a=0;bad=1}if(!(b>-16&&b<16)){b=0;bad=1}this.rL[j]=a;this.rR[j]=b}
+    if(bad){if(direct)this.st.bad++;else this.port.postMessage({t:'bad'})}
+    if(d.ack)this.port.postMessage({t:'ack',f:d.f})}
+  auAt(p,t){if(t<=p[0].t)return p[0].v;const n=p.length;if(t>=p[n-1].t)return p[n-1].v;let lo=0,hi=n-1;while(hi-lo>1){const m=(lo+hi)>>1;if(p[m].t<=t)lo=m;else hi=m}const a=p[lo],b=p[hi];return b.t-a.t<1e-9?b.v:a.v+(b.v-a.v)*(t-a.t)/(b.t-a.t)}
+  sendDirect(m){const st=this.st;
+    if(st.sent-st.got>Math.ceil(this.lat/this.B)+1){st.skip++;return false} // the helper is behind: skip, the notes wait for the next block
+    const f0=m.f,f1=f0+m.n,ev=[];let k=0;while(k<this.q.length&&this.q[k][0]<f1){const x=this.q[k++];ev.push([Math.max(0,Math.round(x[0]-f0)),x[1],x[2],x[3]])}
+    if(k)this.q.splice(0,k);ev.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+    let song=this.pos;if(this.playing){let ps=null;const t=f0/sampleRate;for(const x of this.pass)if(x[0]<=t+1e-6)ps=x[1];if(ps===null&&this.pass.length)ps=this.pass[0][1];song=ps===null?this.pos:t-ps}
+    const prm=[];for(const a of this.au)if(a.pts&&a.pts.length)prm.push([a.pid,this.auAt(a.pts,song)]);
+    m.ev=ev;m.prm=prm;m.song=song;m.bpm=this.bpm;m.playing=this.playing;st.sent++;
+    if(m.L)this.vp.postMessage(m,[m.L.buffer,m.R.buffer]);else this.vp.postMessage(m);return true}
   process(ins,outs){const o=outs[0],i=ins[0],n=o[0].length,f=currentFrame;
     if(this.fill===0)this.f0=f;
     if(this.hasIn&&i&&i.length){this.bL.set(i[0],this.fill);this.bR.set(i[1]||i[0],this.fill)}else{this.bL.fill(0,this.fill,this.fill+n);this.bR.fill(0,this.fill,this.fill+n)}
     this.fill+=n;
     if(this.fill>=this.B){const m={t:'in',f:this.f0,n:this.B};
-      if(this.hasIn){m.L=this.bL;m.R=this.bR;this.port.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}else this.port.postMessage(m);
+      if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)&&this.hasIn){this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}}
+      else if(this.hasIn){m.L=this.bL;m.R=this.bR;this.port.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}else this.port.postMessage(m);
       this.fill=0}
+    if(this.vp&&f-this.stAt>sampleRate/2){this.stAt=f;this.port.postMessage(this.st)}
     const M=this.N-1,oR=o[1]||o[0];for(let s=0;s<n;s++){const j=(f+s)&M;o[0][s]=this.rL[j];oR[s]=this.rR[j];this.rL[j]=0;this.rR[j]=0}
     this.next=f+n;return true}}
 registerProcessor('gd-vst',VstIO);`;
@@ -8161,6 +8185,42 @@ if (rtAvail()) window.desktop.onVstAudio(o => {
   catch (e) { s.node.port.postMessage({ t: 'out', f: o.f, L: o.L, R: o.R, ack: s.offline }); }
 });
 
+// direct audio path (newer app shell): the main process hands back a MessagePort per plug-in; it goes to the node's audio
+// thread, and from then on blocks travel audio thread <-> main process without this page's main thread
+const rtDirectOk = () => rtAvail() && typeof window.desktop.vstPort === 'function' && (() => { try { return localStorage.getItem('gdaw:vdirect') !== '0'; } catch (e) { return true; } })();
+window.addEventListener('message', e => {
+  const k = e.data && e.data.gdVstPort; if (!k || !e.ports || !e.ports[0]) return;
+  const h = k.lastIndexOf('#'), s = RT.streams.get(k.slice(0, h));
+  if (!s || s.gen !== Number(k.slice(h + 1)) || s.offline) { try { e.ports[0].close(); } catch (x) {} return; }
+  // notes already queued for the old path move over first, then the port
+  const l = s.ev.map(x => [x.fr, x.type, x.p, x.v]); s.ev = [];
+  s.direct = true; s.pend = [];
+  if (l.length) s.node.port.postMessage({ t: 'ev', l });
+  rtTpSend(s, true); rtAuSend(s, true);
+  s.node.port.postMessage({ t: 'port', port: e.ports[0] }, [e.ports[0]]);
+});
+function rtTpMsg() {
+  if (!T.playing) return { t: 'tp', playing: false, pos: UI.pos, bpm: 60 / bsAt(Math.max(0, UI.pos)) };
+  const at = Math.abs(T.passCtx - (T.t0 - T.from)) < 1e-9 ? T.t0 : T.passCtx + T.la;
+  return { t: 'tp', playing: true, at, pass: T.passCtx, bpm: 60 / bsAt(Math.max(0, curPos())) };
+}
+function rtTpSend(s, force) {
+  const m = rtTpMsg(), sig = m.playing + ':' + (m.pass ?? m.pos);
+  if (!force && s.tpSig === sig) return; s.tpSig = sig; s.node.port.postMessage(m);
+}
+function rtAuSend(s, force) {
+  const l = s.auto ? s.auto() : [], sig = JSON.stringify(l);
+  if (!force && s.auSig === sig) return; s.auSig = sig; s.node.port.postMessage({ t: 'au', l });
+}
+function rtDirectAll(fn) { for (const s of RT.streams.values()) if (s.direct && !s.offline) fn(s); }
+{ const _pl = play; play = function () { const r = _pl.apply(this, arguments); rtDirectAll(s => rtTpSend(s)); return r; }; }
+{ const _pu = pump; pump = function () { const r = _pu.apply(this, arguments); rtDirectAll(s => rtTpSend(s)); return r; }; }
+{ const _pa = pause; pause = function () { const r = _pa.apply(this, arguments); rtDirectAll(s => rtTpSend(s)); return r; }; }
+setInterval(() => rtDirectAll(s => {
+  rtTpSend(s); rtAuSend(s);
+  const b = 60 / bsAt(Math.max(0, curPos())); if (s.bpmV !== b) { s.bpmV = b; s.node.port.postMessage({ t: 'bpm', v: b }); }
+}), 100);
+
 // the plug-in moved (e.g. VoiSona installed properly into Common Files\VST3 and the old copy removed):
 // find the same plug-in (same class id) elsewhere and point every track and effect that used the old file at it
 async function vstRelocate(p) {
@@ -8213,13 +8273,14 @@ function rtMake(ctx, key, id, hasIn, params, auto) {
     else if (d.t === 'ack') s.acks++;
     else if (d.t === 'late') s.late++;
     else if (d.t === 'bad') s.bad++;
+    else if (d.t === 'st') { s.sent = d.sent; s.got = d.got; s.late = d.late; s.skip = d.skip; s.bad = d.bad; s.fail = d.fail; }
     if (s.wake) s.wake();
   };
   RT.streams.set(key, s);
-  if (!offline) rtStart(s);
+  if (!offline) { rtStart(s); if (rtDirectOk()) window.desktop.vstPort({ id, k: key + '#' + s.gen }); }
   return s;
 }
-function rtDrop(s) { try { s.node.port.onmessage = null; s.node.disconnect(); } catch (e) {} if (RT.streams.get(s.key) === s) RT.streams.delete(s.key); }
+function rtDrop(s) { try { if (s.direct) s.node.port.postMessage({ t: 'bye' }); s.node.port.onmessage = null; s.node.disconnect(); } catch (e) {} if (RT.streams.get(s.key) === s) RT.streams.delete(s.key); }
 function rtSend(s, d) {
   // live: never let requests pile up behind a slow plug-in. A block that could not come back in time anyway is skipped
   // (its notes wait for the next block), so one hiccup costs a click instead of silencing the plug-in for good
@@ -8234,6 +8295,11 @@ function rtSend(s, d) {
   window.desktop.vstAudio({ k: s.key + '#' + s.gen, id: s.id, f: f0, n: d.n, ev, prm, L: d.L, R: d.R, song, bpm: 60 / bsAt(Math.max(0, song)), playing: s.offline || T.playing });
 }
 function rtNote(s, fr, type, p, v) {
+  if (s.direct) { // batched: one message per scheduling pass
+    s.pend.push([fr, type, p, v || 0]);
+    if (!s.pendT) { s.pendT = true; queueMicrotask(() => { s.pendT = false; if (s.pend.length) { s.node.port.postMessage({ t: 'ev', l: s.pend }); s.pend = []; } }); }
+    return;
+  }
   const e = { fr, type, p, v: v || 0 }; let i = s.ev.length;
   while (i > 0 && s.ev[i - 1].fr > fr) i--;
   s.ev.splice(i, 0, e);
@@ -8354,7 +8420,7 @@ function scheduleVstRt(ctx, G, from, to, when) {
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { _sa(ctx, G, from, to, when, out); scheduleVstRt(ctx, G, from, to, when); }; }
 { const _st = stopSources; stopSources = function (at) {
   const r = _st(at);
-  if (typeof LG !== 'undefined' && LG && LG.vstInst) for (const s of LG.vstInst.values()) { s.ev = []; rtNote(s, 0, 2, 0, 0); }
+  if (typeof LG !== 'undefined' && LG && LG.vstInst) for (const s of LG.vstInst.values()) { s.ev = []; if (s.direct) { s.pend = []; s.node.port.postMessage({ t: 'clr' }); } rtNote(s, 0, 2, 0, 0); }
   return r;
 }; }
 // playing the keyboard: straight into the live instance
