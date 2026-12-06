@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612060929">
+<meta name="gd-build" content="202612060932">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -7444,7 +7444,30 @@ async function encodeMp3(buf, kbps = 320, onProg) {
     if (performance.now() - t0 > 40) { onProg && onProg(i / buf.length); await new Promise(r => setTimeout(r)); t0 = performance.now(); }
   }
   const f = enc.flush(); if (f.length) out.push(new Uint8Array(f));
+  const tag = mp3InfoFrame(out); if (tag) out.unshift(tag);
   return new Blob(out, { type: 'audio/mpeg' });
+}
+// an "Info" frame (the CBR form of the Xing header) with the frame count and size: without it some players guess
+// the length from the first frames and show a long song as a few seconds
+function mp3InfoFrame(parts) {
+  try {
+    let n = 0; for (const p of parts) n += p.length;
+    const b = new Uint8Array(n); { let o = 0; for (const p of parts) { b.set(p, o); o += p.length; } }
+    const BR = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], SR = [44100, 48000, 32000];
+    let i = 0, frames = 0, h0 = null;
+    while (i + 4 <= b.length) {
+      if (b[i] !== 0xff || (b[i + 1] & 0xfe) !== 0xfa) { i++; continue; } // MPEG-1 Layer III
+      const br = BR[b[i + 2] >> 4], sr = SR[(b[i + 2] >> 2) & 3]; if (!br || !sr) { i++; continue; }
+      if (!h0) h0 = b.slice(i, i + 4);
+      i += Math.floor(144000 * br / sr) + ((b[i + 2] >> 1) & 1); frames++;
+    }
+    if (!h0 || !frames) return null;
+    const br = BR[h0[2] >> 4], sr = SR[(h0[2] >> 2) & 3], size = Math.floor(144000 * br / sr), mono = (h0[3] >> 6) === 3;
+    const t = new Uint8Array(size); t.set(h0); t[2] &= ~2; // no padding
+    const o = 4 + (mono ? 17 : 32), dv = new DataView(t.buffer);
+    t.set([73, 110, 102, 111], o); dv.setUint32(o + 4, 3); dv.setUint32(o + 8, frames); dv.setUint32(o + 12, n + size);
+    return t;
+  } catch (e) { return null; }
 }
 
 /* ============ glitch edits: stutter, roll, tape stop (audio clips) and note stutter (MIDI clips) ============ */
