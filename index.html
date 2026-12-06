@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612061421">
+<meta name="gd-build" content="202612061429">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -955,6 +955,8 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 #focusBar button{height:24px;padding:0 10px;font-size:12px;border-radius:999px}
 .th.focus{box-shadow:inset 3px 0 0 #ffd27a}
 .loadm .ldwhy{font-size:12px;opacity:.75;margin:-4px 0 6px 14px}
+#afBtn{position:relative;font-size:14px;opacity:.5}#afBtn.on{opacity:1;color:#9fd8ff}
+#afBtn i{position:absolute;right:2px;bottom:1px;font-size:9px;font-style:normal;font-weight:700;color:#9fd8ff}
 </style>
 </head>
 <body>
@@ -10697,6 +10699,71 @@ function focusMenuItems(tr) {
   _rh(); focusBar();
   const tr = focusTrack(); if (!tr) return;
   const h = headList.querySelector(`.th[data-id="${tr.id}"]`); if (h) h.classList.add('focus');
+}; }
+
+/* ============ auto-freeze: tracks you are not touching play from frozen copies, by themselves ============
+   While nothing plays, tracks are measured and the ones that cost something are frozen in the background, one at a
+   time (perf.js freeze: same sound, almost no load). A track you select, open a plug-in window for, or edit plays
+   live again at once (an edit makes its freeze stale); once you leave it alone it is frozen again. Only tracks this
+   feature froze (tr.frzA) are touched: tracks frozen by hand or by focus mode stay as they are. */
+const AF = { on: (() => { try { return localStorage.getItem('gdaw:autofrz') !== '0'; } catch (e) { return true; } })(), lastEdit: 0, busy: false, cost: new Map(), skip: new Set() };
+const AF_IDLE = 2500, AF_MIN = 0.015, AF_BUDGET = 700e6; // ms of quiet before working, load worth freezing, bytes of frozen audio
+FRZ_LIVE_KEYS.add('frzA');
+{ const _end = end; end = function (o) { AF.lastEdit = performance.now(); return _end.apply(this, arguments); }; }
+function afBytes() { let n = 0; for (const f of FRZ.values()) if (f.buf) n += f.buf.length * f.buf.numberOfChannels * 4; return n; }
+// in use right now: a plug-in window is open (its knobs change the sound without changing the song), recording, focus
+function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
+function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
+function afCandidates() {
+  return P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && t.clips.some(c => !c.mute) && !afBusyUser(t)
+    && !(t.type === 'audio' && !t.fx.some(f => f.on !== false)) // plain audio is already light
+    && ((!t.frz) || (t.frzA && frzState(t) === 'stale')));
+}
+async function afStep() {
+  if (!AF.on || AF.busy || T.playing || REC.on || FRZ_JOB.size || performance.now() - AF.lastEdit < AF_IDLE || !ac) return;
+  const list = afCandidates(); if (!list.length) return;
+  AF.busy = true;
+  try {
+    for (const t of list) {
+      if (T.playing || REC.on || performance.now() - AF.lastEdit < AF_IDLE || afBusyUser(t)) return;
+      const sig = frzSig(t); if (AF.skip.has(t.id + sig)) continue;
+      // real-time VST runs in the helper, where the meter cannot see it: always worth freezing
+      const vst = typeof rtOn === 'function' && (rtOn(t) || t.fx.some(f => vstFxOn(f)));
+      let cost = AF.cost.get(t.id + sig);
+      if (cost == null && !vst) { const c = t.clips.find(c => !c.mute); cost = await measureTrackLoad(t, c.start + Math.min(c.len / 2, 2), 0.4); AF.cost.set(t.id + sig, cost); }
+      if (!vst && cost < AF_MIN) { AF.skip.add(t.id + sig); continue; }
+      const secs = Math.max(...t.clips.map(c => c.start + c.len)) - Math.min(...t.clips.map(c => c.start)) + 3;
+      if (afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return; // keep memory in check on an 8 GB PC
+      if (T.playing || performance.now() - AF.lastEdit < AF_IDLE) return;
+      await freezeTrack(t, { quiet: true });
+      if (t.frz && !t.frzA) t.frzA = true;
+      afBar(); return; // one per step: the screen stays responsive
+    }
+  } finally { AF.busy = false; }
+}
+setInterval(() => { afStep().catch(e => console.warn('auto-freeze', e)); }, 1500);
+// opening its plug-in window (or recording on it): it plays live right away. Editing it does that by itself (the freeze goes stale)
+setInterval(() => {
+  if (!AF.on) return;
+  for (const t of P.tracks) if (t.frzA && afActive(t)) { delete t.frzA; FRZ.delete(t.id); SRC.delete('frz:' + t.id); delete t.frz; syncGraph(); renderHeads(); UI.dirty = true; }
+}, 300);
+function setAutoFreeze(on) {
+  AF.on = !!on; try { localStorage.setItem('gdaw:autofrz', on ? '1' : '0'); } catch (e) {}
+  if (!on) { for (const t of P.tracks) if (t.frzA) { delete t.frzA; delete t.frz; FRZ.delete(t.id); SRC.delete('frz:' + t.id); } syncGraph(); renderHeads(); }
+  afBar();
+  toast(on ? '自動フリーズ：オン。止まっている間に、触っていない重いトラックを裏で固めます（音は同じ）。いじったトラックはすぐ元に戻ります' : '自動フリーズ：オフ（自動で固めたトラックを元に戻しました）', 5000);
+}
+function afBar() {
+  const b = document.getElementById('afBtn'); if (!b) return;
+  const n = P.tracks.filter(t => t.frzA && frzState(t) === 'ok').length;
+  b.classList.toggle('on', AF.on); b.querySelector('i').textContent = AF.on && n ? n : '';
+  b.title = AF.on ? `自動フリーズ：オン（今 ${n} 本を固めた音で鳴らしています）。クリックでオフ` : '自動フリーズ：オフ。クリックでオン（触っていないトラックを裏で固めて軽くします）';
+}
+{ const lb = document.getElementById('liteBtn');
+  if (lb) { const b = document.createElement('button'); b.className = 'ic'; b.id = 'afBtn'; b.innerHTML = '<span>❄</span><i></i>'; b.onclick = () => setAutoFreeze(!AF.on); lb.after(b); afBar(); } }
+{ const _rh = renderHeads; renderHeads = function () {
+  _rh(); afBar();
+  for (const t of P.tracks) { if (!t.frzA) continue; const b = headList.querySelector(`.th[data-id="${t.id}"] .frzb`); if (b) b.title = '自動フリーズ中：触っていないので固めた音で鳴らしています（軽い）。いじるとすぐ元に戻ります'; }
 }; }
 
 /* ============ singing synths that live in a VST (VoiSona and the like) ============ */
