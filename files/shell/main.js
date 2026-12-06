@@ -195,8 +195,9 @@ ipcMain.on("vstport", (e, o) => {
   port1.start();
   e.sender.postMessage("vstport", String(o && o.k), [port2]);
 });
-ipcMain.handle("vst", async (_e, { op, id, path: pth, cid, state, sr, bpm, notes, secs, dir, block }) => {
+ipcMain.handle("vst", async (_e, { op, id, path: pth, cid, state, sr, bpm, notes, secs, dir, block, cmd, args, files, plan, offline, plugs, from, to }) => {
   try {
+    if (op === "eng") return await engOp({ cmd, args, files, plan, sr, offline, plugs, from, to });
     if (op === "available") return { ok: process.platform === "win32" && fs.existsSync(VSTHOST) || !!process.env.GLASSDAW_VSTHOST };
     if (op === "scan") {
       surgeData();
@@ -246,6 +247,33 @@ ipcMain.handle("vst", async (_e, { op, id, path: pth, cid, state, sr, bpm, notes
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   return { ok: false, error: "unknown" };
 });
+// the native engine inside the helper: the page hands over a plan and its audio, then plays or exports it
+const ENG = { out: null };
+async function engOp({ cmd, args, files, plan, sr, offline, plugs, from, to }) {
+  const E = path.join(VTMP, "eng");
+  if (cmd === "load") {
+    await fs.promises.rm(E, { recursive: true, force: true }); await fs.promises.mkdir(E, { recursive: true });
+    for (const [n, b] of files || []) await fs.promises.writeFile(path.join(E, path.basename(String(n))), Buffer.from(b));
+    const pf = path.join(E, "plan.json"); await fs.promises.writeFile(pf, String(plan));
+    const map = Object.entries(plugs || {}).map(([n, i]) => Number(n) + "=" + vid(i)).join(";") || "-";
+    return vstReply(await vstCmd("eng_load", pf, E, Number(sr) || 48000, offline ? 1 : 0, map));
+  }
+  if (cmd === "render") {
+    if (ENG.out) fs.promises.unlink(ENG.out).catch(() => {});
+    ENG.out = path.join(VTMP, "eng-" + Date.now() + ".wav");
+    return vstReply(await vstCmd("eng_render", ENG.out, Number(from) || 0, Number(to) || 0));
+  }
+  if (cmd === "result") {
+    if (!ENG.out) return { ok: false, error: "no export" };
+    const b = await fs.promises.readFile(ENG.out); fs.promises.unlink(ENG.out).catch(() => {}); ENG.out = null; return { ok: true, wav: b };
+  }
+  if (["status", "out", "outstop", "play", "stop", "loop", "mix", "pos", "unload"].includes(cmd)) {
+    const r = vstReply(await vstCmd("eng_" + cmd, ...(args || []).map(String)));
+    if (r.ok && (cmd === "status" || cmd === "out")) r.o = JSON.parse(r.body);
+    return r;
+  }
+  return { ok: false, error: "unknown engine command" };
+}
 app.on("will-quit", () => { try { if (vst.proc) vst.proc.stdin.write("quit\n"); } catch {} try { fs.rmSync(VTMP, { recursive: true, force: true }); } catch {} });
 const argFile = argv => argv.slice(1).find(a => /\.gdaw$/i.test(a) && fs.existsSync(a));
 ipcMain.handle("startFile", () => argFile(process.argv) || null);

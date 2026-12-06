@@ -1,8 +1,8 @@
 {
- "build": 202612061546,
- "sha256": "faeb3b68da9663c52dd9508c7db86f33c827f9751eef5fb00acc165e25626c1a",
+ "build": 202612061939,
+ "sha256": "57045d992cc8835ea8c5dc1fd452bc2b2bf53048b3a1a66dfaa63c5db0662914",
  "shell": 2,
- "note": "自動フリーズを最初はオフにした（上の❄ボタンでオン）",
+ "note": "フリーズしたトラックがマスター音量の分だけズレて鳴るのを修正",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
