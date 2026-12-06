@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612060741">
+<meta name="gd-build" content="202612060918">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -10329,7 +10329,7 @@ for (const k of ['reverb', 'shimmer']) {
    after opening a project, frozen tracks are rendered again in the background. */
 const FRZ = new Map();          // track id -> { buf, from, len, sig }
 const FRZ_JOB = new Map();      // track id -> promise while rendering
-let FRZ_ONLY = null;            // during a freeze render: the ids the offline engine should see
+let FRZ_ONLY = null;            // during a freeze render: id -> the (neutral) track the offline engine should see
 const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 'sends', 'out', 'av', 'frz', 'frzF', 'auto']);
 function frzSig(tr) {
   const o = {}; for (const k in tr) if (!FRZ_LIVE_KEYS.has(k)) o[k] = tr[k];
@@ -10354,7 +10354,7 @@ function frzView(ctx) {
   if (!any) return null;
   const out = [];
   for (const t of P.tracks) {
-    if (only) { if (only.has(t.id)) out.push(t); continue; }
+    if (only) { if (only.has(t.id)) out.push(only.get(t.id)); continue; }
     out.push(frzState(t) === 'ok' ? frzStandIn(t, FRZ.get(t.id)) : t);
   }
   return out;
@@ -10378,19 +10378,16 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     const sig = frzSig(tr);
     // tracks whose sound keys this track's effects (sidechain) have to play along, but only this track reaches the output
     const keys = new Set(tr.fx.map(f => f.p && f.p.key).filter(Boolean));
-    const keep = { vol: tr.vol, pan: tr.pan, mute: tr.mute, solo: tr.solo, av: tr.auto && tr.auto.vol, ap: tr.auto && tr.auto.pan };
-    const keysMute = P.tracks.filter(t => keys.has(t.id)).map(t => [t, t.mute]);
+    // the render sees neutral stand-ins (fader at 0 dB, centred, unmuted) instead of changing the real track: a long
+    // render used to leave the live track at 0 dB (louder) and unmuted for as long as it took
+    const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
+    const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
+    for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
     let buf;
-    FRZ_ONLY = new Set([tr.id, ...keys]);
+    FRZ_ONLY = view;
     try {
-      tr.vol = 0; tr.pan = 0; tr.mute = false; tr.solo = false; if (tr.auto) { delete tr.auto.vol; delete tr.auto.pan; }
-      for (const [t] of keysMute) t.mute = false;
       buf = await renderOffline({ from, to, tail, mix: false, toMaster: new Set([tr.id]), masterFx: false, sr: ac.sampleRate });
-    } finally {
-      FRZ_ONLY = null;
-      Object.assign(tr, { vol: keep.vol, pan: keep.pan, mute: keep.mute, solo: keep.solo }); if (keep.av) tr.auto.vol = keep.av; if (keep.ap) tr.auto.pan = keep.ap;
-      for (const [t, m] of keysMute) t.mute = m;
-    }
+    } finally { FRZ_ONLY = null; }
     let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
@@ -10592,7 +10589,9 @@ async function enterFocus(tr) {
   if (P.focus && P.focus !== tr.id) leaveFocus({ quiet: true });
   act(() => { P.focus = tr.id; if (tr.frz) { delete tr.frz; delete tr.frzF; } }, { live: true });
   FRZ.delete(tr.id); SRC.delete('frz:' + tr.id);
-  const todo = P.tracks.filter(t => t !== tr && (t.type === 'midi' || t.type === 'audio') && t.clips.some(c => !c.mute) && !t.mute && frzState(t) !== 'ok');
+  // an audio track with no effects already plays straight from memory: freezing it saves nothing and a long one takes ages
+  const light = t => t.type === 'audio' && !t.fx.some(f => f.on !== false);
+  const todo = P.tracks.filter(t => t !== tr && (t.type === 'midi' || t.type === 'audio') && !light(t) && t.clips.some(c => !c.mute) && !t.mute && frzState(t) !== 'ok');
   focusBar();
   if (!todo.length) { toast(`「${tr.name}」だけ触れる状態です（ほかのトラックはもうフリーズ済み）`, 4000); return; }
   for (const [k, t] of todo.entries()) {
