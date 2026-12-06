@@ -1,8 +1,8 @@
 {
- "build": 202612060932,
- "sha256": "cdc12906eae9a9e250ee377f6d0c5ea473fb81ac6cc25c8e95f51f8523e12f15",
+ "build": 202612061421,
+ "sha256": "9bfb897aabf00879e6a0580b3b7eaa0e1798ae706e9e6c781172b4e8643ac0cd",
  "shell": 2,
- "note": "MP3に長さの情報を付けるようにした（プレーヤーによって長さが短く表示されていた）",
+ "note": "重さメーター：軽量モードの再生と同じ条件で測るようにし、重いトラックは何が重いか（エフェクト名）も出すようにした",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",

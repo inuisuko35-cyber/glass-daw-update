@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612060932">
+<meta name="gd-build" content="202612061421">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -954,6 +954,7 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 #focusBar{position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:29;display:flex;align-items:center;gap:10px;padding:5px 6px 5px 14px;border-radius:999px;background:#26262c;border:1px solid rgba(255,200,90,.45);box-shadow:0 6px 18px rgba(0,0,0,.45);font-size:12px;color:#ffd27a}
 #focusBar button{height:24px;padding:0 10px;font-size:12px;border-radius:999px}
 .th.focus{box-shadow:inset 3px 0 0 #ffd27a}
+.loadm .ldwhy{font-size:12px;opacity:.75;margin:-4px 0 6px 14px}
 </style>
 </head>
 <body>
@@ -10599,6 +10600,41 @@ async function askKitRoot() {
     if (await askKitRoot()) { b = await kitFromRoot(path); if (b) { toast('音を読み込めました。次からはこのフォルダから自動で読みます', 4000); return b; } toast('そのフォルダには音が見つかりませんでした。展開してできた「GlassDAW」フォルダ（GlassDAW.exe があるところ）を選んでください', 8000); }
     throw e;
   }
+}; }
+
+/* ============ load meter: measure what live playback really runs, and say what makes a track heavy ============
+   The meter renders offline, where 軽量モード's cheaper reverb and thinner unison never applied, so it showed more
+   than live playback costs. While it measures, its context now counts as live. For the heaviest tracks it also
+   measures the track once without each effect, to name the effect (or the instrument) that costs the most. */
+let LOADM_CTX = null;
+{ const _lu = liveUni; liveUni = function (ctx, n) { return ctx && ctx === LOADM_CTX && UI.lite && n > 3 ? 3 : _lu(ctx, n); }; }
+{ const _lv = lightVerbOK; lightVerbOK = function (ctx) { if (ctx && ctx === LOADM_CTX) return UI.lite && GD_WASM_MOD && !GD_WASM_OFF && aqReady.has(ctx); return _lv(ctx); }; }
+{ const _OAC = OfflineAudioContext; let arm = false;
+  window.OfflineAudioContext = function (...a) { const c = new _OAC(...a); if (arm) { LOADM_CTX = c; arm = false; } return c; };
+  window.OfflineAudioContext.prototype = _OAC.prototype; Object.setPrototypeOf(window.OfflineAudioContext, _OAC);
+  const _mt = measureTrackLoad; measureTrackLoad = async function (tr, from, secs) { arm = true; try { return await _mt(tr, from, secs); } finally { arm = false; LOADM_CTX = null; } };
+}
+// what in this track costs the most: each effect (measured as the drop when it is left out) and the instrument
+async function heaviestPart(tr, from, total) {
+  const fx = tr.fx.filter(f => f.on !== false); if (!fx.length) return null;
+  const parts = [];
+  for (const f of fx) { const v = await measureTrackLoad({ ...tr, fx: tr.fx.filter(x => x !== f) }, from, 0.5); parts.push([(FX[f.type] && FX[f.type].n) || f.type, total - v]); }
+  const bare = await measureTrackLoad({ ...tr, fx: [] }, from, 0.5); parts.push(['音源そのもの', bare]);
+  parts.sort((a, b) => b[1] - a[1]); return parts[0][1] > 0.02 ? parts[0] : null;
+}
+{ const _olm = openLoadMeter; openLoadMeter = async function () {
+  await _olm();
+  const m = document.querySelector('.loadm'); if (!m) return;
+  const rows = [...m.querySelectorAll('.ldr')].slice(1, 4); // the three heaviest tracks
+  const from = UI.pos;
+  for (const r of rows) {
+    if (!m.isConnected) return;
+    const name = r.querySelector('.ldn').textContent, tr = P.tracks.find(t => t.name === name), pct = parseFloat(r.querySelector('b').textContent) / 100;
+    if (!tr || pct < 0.05) continue;
+    const hp = await heaviestPart(tr, from, pct); if (!hp || !m.isConnected) continue;
+    const n = document.createElement('div'); n.className = 'ldwhy'; n.textContent = `└ いちばん重いのは「${hp[0]}」（約${Math.round(hp[1] * 100)}%）`; r.after(n);
+  }
+  if (UI.lite) { const p = m.querySelector('.card > p.note'); if (p && !p.dataset.lite) { p.dataset.lite = 1; p.textContent += '（⚡軽量モードの再生と同じ条件で測っています）'; } }
 }; }
 
 /* ============ focus mode: touch one heavy track while everything else plays from frozen copies ============
