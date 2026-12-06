@@ -1,8 +1,8 @@
 {
- "build": 202612060741,
- "sha256": "9b8402ce27df177b4d566647236840a6dc1ecc11443d8819036be739c8d80abb",
+ "build": 202612060918,
+ "sha256": "a129e285fbd68368466809755aedb6b6eac176eb014b9015d2bf4bcc4dea3bfc",
  "shell": 2,
- "note": "VSTの音の受け渡しを、画面の処理を通らない直通にした（新しい本体ファイルが入っているとき）",
+ "note": "集中モード：フリーズ中に音が大きくなる問題を修正、エフェクトのない音声トラックは固めずに飛ばす",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
