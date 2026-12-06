@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612061520">
+<meta name="gd-build" content="202612061546">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -10718,7 +10718,7 @@ function focusMenuItems(tr) {
    time (perf.js freeze: same sound, almost no load). A track you select, open a plug-in window for, or edit plays
    live again at once (an edit makes its freeze stale); once you leave it alone it is frozen again. Only tracks this
    feature froze (tr.frzA) are touched: tracks frozen by hand or by focus mode stay as they are. */
-const AF = { on: (() => { try { return localStorage.getItem('gdaw:autofrz') !== '0'; } catch (e) { return true; } })(), lastEdit: 0, busy: false, cost: new Map(), skip: new Set() };
+const AF = { on: (() => { try { return localStorage.getItem('gdaw:autofrz') === '1'; } catch (e) { return false; } })(), lastEdit: 0, busy: false, cost: new Map(), skip: new Set() };
 const AF_IDLE = 2500, AF_MIN = 0.015, AF_BUDGET = 700e6; // ms of quiet before working, load worth freezing, bytes of frozen audio
 FRZ_LIVE_KEYS.add('frzA');
 { const _end = end; end = function (o) { AF.lastEdit = performance.now(); return _end.apply(this, arguments); }; }
