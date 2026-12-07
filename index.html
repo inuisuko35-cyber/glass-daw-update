@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070625">
+<meta name="gd-build" content="202612070649">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8087,7 +8087,7 @@ async function addGsmpTrack() {
 // A helper process loads the plug-in and opens its own window. Each MIDI clip is rendered through it in the
 // background (a few seconds) and played back like an audio clip; editing notes or the sound renders it again.
 INST.vst = { n: 'VSTプラグイン', p: [n_('vol', '音量', -24, 12, 0, 'dB'), n_('tail', '余韻の長さ', 0, 8, 2, 's')] };
-const VST = { list: null, open: new Map(), bufs: new Map(), pending: new Set(), queue: [], running: false, errs: new Map(), editing: new Set() };
+const VST = { list: null, open: new Map(), bufs: new Map(), pending: new Set(), queue: [], running: false, errs: new Map(), editing: new Set(), retry: new Map() };
 const vstOk = () => !!(window.desktop && window.desktop.vst);
 const isVst = tr => !!(tr && tr.inst && tr.inst.type === 'vst');
 const vstHasPlug = tr => isVst(tr) && !!tr.inst.p.cid;
@@ -8157,7 +8157,25 @@ async function vstRender(tr, c, key) {
   if (!r.ok && r.error === 'streaming' && !rtOn(tr)) { await vstCall({ op: 'unstream', id: tr.id }); r = await vstCall(ro); } // just switched from リアルタイム
   if (!r.ok) { VST.errs.set(tr.id, r.error); return null; }
   decodeCtx = decodeCtx || new OfflineAudioContext(2, DEC_SR, DEC_SR);
-  return decodeCtx.decodeAudioData(r.wav.buffer.slice(r.wav.byteOffset, r.wav.byteOffset + r.wav.byteLength));
+  const b = await decodeCtx.decodeAudioData(r.wav.buffer.slice(r.wav.byteOffset, r.wav.byteOffset + r.wav.byteLength));
+  // sample plug-ins (e.g. Virtual Pianist VOGUE) keep loading their samples in the background after opening:
+  // the first render can come out silent at the start. If the notes start early but the start is near-silent
+  // while the rest sounds, wait and render again (up to 4 times).
+  if (key != null && vstHeadSilent(b, notes) && (VST.retry.get(key) || 0) < 4) {
+    VST.retry.set(key, (VST.retry.get(key) || 0) + 1);
+    console.warn('VST: start of the clip came out silent, rendering again', tr.inst.p.name);
+    await new Promise(res => setTimeout(res, 1500));
+    return vstRender(tr, c, key);
+  }
+  if (key != null) VST.retry.delete(key);
+  return b;
+}
+function vstHeadSilent(b, notes) {
+  const t0 = Math.min(...notes.map(n => n[0])); if (t0 > 1) return false;
+  const sr = b.sampleRate, a = Math.floor(t0 * sr), h = Math.min(b.length, a + Math.floor(1.5 * sr));
+  let head = 0, all = 0;
+  for (let ch = 0; ch < b.numberOfChannels; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < d.length; i++) { const v = Math.abs(d[i]); if (v > all) all = v; if (i >= a && i < h && v > head) head = v; } }
+  return all > 0.05 && head < all * 0.08;
 }
 // background renderer: one clip at a time, newest edits first
 function vstMissing() {
