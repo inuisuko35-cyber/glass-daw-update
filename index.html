@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612071329">
+<meta name="gd-build" content="202612071403">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8670,9 +8670,11 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   for (const s of G.starters) s.start(0, from);
   const streams = [...RT.streams.values()].filter(s => s.ctx === oc);
   libStatus('VSTの準備中…');
-  for (const s of streams) { s.from = from; if (!(await rtStart(s))) toast('VSTを使えませんでした: ' + (VST.errs.get(s.id) || s.params().name || ''), 5000); }
+  // a plug-in that could not be opened stays silent in this render (and counts as failed) instead of making every block wait 30 s for it
+  for (const s of streams) { s.from = from; if (!(await rtStart(s))) { s.dead = true; s.offFail = (s.offFail || 0) + 1; toast('VSTを使えませんでした: ' + (VST.errs.get(s.id) || s.params().name || ''), 5000); } }
+  const live = streams.filter(s => !s.dead);
   const B = RT_OB, wait = () => new Promise(res => {
-    const done = () => streams.every(s => s.got >= s.sent && s.acks >= s.got);
+    const done = () => live.every(s => s.got >= s.sent && s.acks >= s.got);
     if (done()) return res();
     const iv = setInterval(() => { if (done()) { clearInterval(iv); streams.forEach(s => s.wake = null); res(); } }, 20);
     streams.forEach(s => s.wake = () => { if (done()) { clearInterval(iv); streams.forEach(x => x.wake = null); res(); } });
@@ -8682,8 +8684,8 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
     const need = Math.round(at * sr) / B;
     // wait for every plug-in's block to be handed over (it comes through this page's busy main thread). This used to give
     // up after 1 s, and a block that was not sent became a gap in the export: now it waits as long as it takes
-    for (let g = 0; g < 15000 && streams.some(s => s.sent < need); g++) await new Promise(r => setTimeout(r, 2));
-    for (const s of streams) if (s.sent < need) s.offFail = (s.offFail || 0) + 1; // still missing after 30 s: the export is redone
+    for (let g = 0; g < 15000 && live.some(s => s.sent < need); g++) await new Promise(r => setTimeout(r, 2));
+    for (const s of live) if (s.sent < need) s.offFail = (s.offFail || 0) + 1; // still missing after 30 s: the export is redone
     await wait(); if (F % (B * 64) === 0) libStatus(`VSTを通して書き出し中… ${Math.round(100 * at * sr / total)}%`);
     next();
   }); };
@@ -10529,13 +10531,18 @@ for (const k of ['reverb', 'shimmer']) {
    whose track changed (or that is missing) is rendered again in the background. */
 const FRZ = new Map();          // track id -> { buf, from, len, sig }
 const FRZ_JOB = new Map();      // track id -> promise while rendering
-let FRZ_ONLY = null;            // during a freeze render: id -> the (neutral) track the offline engine should see
+// during a freeze render: its toMaster set -> (id -> the neutral track the offline engine should see). Keyed by the render's
+// own set, not one global: renders wait their turn (offLocked), and a second freeze used to overwrite the first one's view
+// while it waited, so that render built the whole song (every VST in it) instead of its one track
+const FRZ_VIEWS = new Map();
+const frzOnlyOf = tm => (tm && FRZ_VIEWS.get(tm)) || null;
 const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 'sends', 'out', 'av', 'frz', 'frzF', 'auto']);
 function frzSig(tr) {
   const o = {}; for (const k in tr) if (!FRZ_LIVE_KEYS.has(k)) o[k] = tr[k];
   const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
   // a VST's state can be ~550k chars: sign it by its (memoized) hash
-  return JSON.stringify([o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
+  // 'f2': freezes made before the FRZ_VIEWS fix may hold other tracks too, so they are made again once
+  return JSON.stringify(['f2', o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
 }
 function frzState(tr) { // 'off' | 'ok' | 'stale' | 'busy'
   if (!tr.frz) return 'off'; if (FRZ_JOB.has(tr.id)) return 'busy';
@@ -10565,7 +10572,7 @@ function frzView(ctx, only) {
 function frzWithV(v, fn) { if (!v) return fn(); const keep = P.tracks; P.tracks = v; try { return fn(); } finally { P.tracks = keep; } }
 function frzWith(ctx, fn) { return frzWithV(frzView(ctx), fn); }
 { const _bg = buildGraph; buildGraph = function (ctx, opt) {
-  const only = FRZ_ONLY && opt && opt.toMaster && opt.toMaster === FRZ_ONLY.key ? FRZ_ONLY.view : null;
+  const only = frzOnlyOf(opt && opt.toMaster);
   const v = frzView(ctx, only), G = frzWithV(v, () => _bg(ctx, opt));
   // a freeze is the track before the master: the master fader is applied again when the frozen copy plays
   // (it used to be baked in as well, so with the master at -1 dB a frozen track came out 1 dB quieter)
@@ -10592,10 +10599,10 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
     for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
     let buf;
-    const key = new Set([tr.id]); FRZ_ONLY = { key, view };
+    const key = new Set([tr.id]); FRZ_VIEWS.set(key, view);
     try {
       buf = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
-    } finally { FRZ_ONLY = null; }
+    } finally { FRZ_VIEWS.delete(key); }
     let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
@@ -10970,7 +10977,7 @@ function offLocked(fn) { const run = OFF_LOCK.then(() => { OFF_BUSY++; return fn
 // an export (the export window is open): render every track fresh instead of from frozen copies, pause the live audio so
 // the real-time plug-ins stop working alongside it, and if the helper failed any plug-in block, render the whole thing again
 { const _ro = renderOffline; renderOffline = function (o) { return offLocked(async () => {
-  const ex = document.getElementById('exportModal'), isExport = !!(ex && !ex.hidden) && !(FRZ_ONLY && o.toMaster === FRZ_ONLY.key);
+  const ex = document.getElementById('exportModal'), isExport = !!(ex && !ex.hidden) && !frzOnlyOf(o.toMaster);
   if (!isExport) return _ro(o);
   const wasRunning = ac && ac.state === 'running';
   FRZ_BYPASS = true; if (wasRunning) { try { await ac.suspend(); } catch (e) {} }
@@ -11633,9 +11640,9 @@ async function natStem(tr, from, to, sr) {
   const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
   const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
   for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
-  const key = new Set([tr.id]); FRZ_ONLY = { key, view };
+  const key = new Set([tr.id]); FRZ_VIEWS.set(key, view);
   try { return { buf: await NAT.ro({ from, to, tail: 0, mix: false, toMaster: key, masterFx: false, sr }), from }; }
-  finally { FRZ_ONLY = null; }
+  finally { FRZ_VIEWS.delete(key); }
 }
 function natWavBuf(bytes) { // 32-bit float stereo WAV from the helper
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), v = new DataView(b.buffer, b.byteOffset, b.byteLength);
@@ -11680,7 +11687,7 @@ async function nativeRender({ from, to, tail = 0, sr }) {
 }
 // a full-mix export goes through the engine when it is switched on; anything wrong and the old path makes the file instead
 { const _ro = renderOffline; NAT.ro = _ro; renderOffline = async function (o) {
-  const ex = document.getElementById('exportModal'), isMix = !!(ex && !ex.hidden) && o.mix !== false && !o.toMaster && o.masterFx !== false && !FRZ_ONLY;
+  const ex = document.getElementById('exportModal'), isMix = !!(ex && !ex.hidden) && o.mix !== false && !o.toMaster && o.masterFx !== false && !frzOnlyOf(o.toMaster);
   if (!isMix || !natOn() || !natAvail()) return _ro(o);
   try { const t0 = performance.now(); const b = await nativeRender(o); console.log('native export', ((performance.now() - t0) / 1000).toFixed(1) + ' s'); return b; }
   catch (e) { console.warn('native export', e); libStatus(''); toast('新しいエンジンでは書き出せなかったので、今までの方法で書き出します（' + e.message + '）', 7000); return _ro(o); }
