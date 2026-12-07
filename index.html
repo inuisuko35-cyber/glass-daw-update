@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070930">
+<meta name="gd-build" content="202612071329">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -3025,6 +3025,9 @@ async function checkRestore() {
     P = p; H.u = []; H.r = []; afterLoad(); UI.savedSnap = ''; updTitle(); toast('復元しました（ファイルにはまだ保存されていません）', 3000);
   };
   $('#restoreNo').onclick = async () => { $('#restore').hidden = true; await idbClear(); };
+  // the page was just switched to a new version (or reloaded to install a fix): the song comes back by itself
+  let auto = 0; try { auto = Number(localStorage.getItem('gdaw:autorestore')) || 0; localStorage.removeItem('gdaw:autorestore'); } catch (e) {}
+  if (auto && Date.now() - auto < 10 * 60 * 1000) $('#restoreYes').onclick();
 }
 
 
@@ -8134,12 +8137,25 @@ async function vstScan(force) {
   try { localStorage.setItem('gdaw:vstlist4', JSON.stringify(VST.list)); } catch (e) {}
   return VST.list;
 }
+// the state the plug-in reports before its window is used: pulling the same state back later is no change
+const VST_BASE = new Map();
+async function vstBase(id) { const o = VST.open.get(id); if (!o) return; const r = await vstCall({ op: 'state', id }); if (r && r.ok && VST.open.get(id) === o) VST_BASE.set(id, { rep: r.state, loaded: o.state }); }
+// pull the plug-in's state into the song only when its window was used: rendering alone changes what some plug-ins report
+// (Vital rewrites internal data on every render, same length), and taking that in made a frozen track go stale, freeze again, forever
+async function vstSettle(id, p) {
+  if (VST.editing.has(id)) { if (id.startsWith('f-')) { const f = allFx().find(x => 'f-' + x.id === id); if (f) return vstFxPull(f); } else { const tr = P.tracks.find(t => t.id === id); if (tr) return vstPullState(tr); } return; }
+  if (!VST.open.has(id)) return; const r = await vstCall({ op: 'state', id }); if (r && r.ok) VST_BASE.set(id, { rep: r.state, loaded: p.state || '' });
+}
+// the state to keep for what the plug-in reports now (back at its untouched state = the state it was opened with)
+function vstKeepState(id, s) { const b = VST_BASE.get(id); return b && b.rep === s ? b.loaded : s; }
 async function vstEnsureOpen(tr) { return vstEnsure(tr.id, tr.inst.p); }
 // after the plug-in window was used: pull its settings into the project (undoable, saved with the song)
 async function vstPullState(tr) {
   if (!vstHasPlug(tr) || !VST.open.has(tr.id)) return;
   const r = await vstCall({ op: 'state', id: tr.id }); if (!r.ok) return;
-  if (r.state !== (tr.inst.p.state || '')) { act(() => { tr.inst.p.state = r.state; }, { live: true }); VST.open.set(tr.id, { cid: tr.inst.p.cid, state: r.state }); vstKick(); }
+  // some plug-ins (Vital) report a different state right after loading one, with nothing changed: that is not an edit
+  const ns = vstKeepState(tr.id, r.state);
+  if (ns !== (tr.inst.p.state || '')) { act(() => { tr.inst.p.state = ns; }, { live: true }); VST.open.set(tr.id, { cid: tr.inst.p.cid, state: ns }); vstKick(); }
 }
 window.addEventListener('focus', () => { for (const id of VST.editing) { const tr = P.tracks.find(t => t.id === id); if (tr) vstPullState(tr); } });
 // opening a big sample plug-in can take a while (and commands wait for a render in progress): say so, and say when it seems stuck
@@ -8156,6 +8172,7 @@ async function vstEdit(tr) {
   let r;
   try {
     if (!(await vstEnsureOpen(tr))) { done(); toast('プラグインを開けませんでした: ' + (VST.errs.get(tr.id) || ''), 6000); return; }
+    await vstBase(tr.id);
     r = await vstCall({ op: 'edit', id: tr.id });
   } finally { done(); }
   if (!r.ok) { toast(r.error === 'no editor' ? 'このプラグインには画面がありません' : 'プラグインの画面を開けませんでした: ' + r.error, 4000); return; }
@@ -8219,7 +8236,7 @@ async function vstWork() {
       const { tr, c, k } = m[0]; VST.pending.add(k); libStatus(`VSTの音を作成中…（${tr.inst.p.name}）`);
       let b = null; try { b = await vstRender(tr, c, k); } catch (e) { console.error(e); }
       VST.pending.delete(k);
-      if (b) { VST.bufs.set(k, b); if (VST.bufs.size > 300) VST.bufs.delete(VST.bufs.keys().next().value); UI.dirty = true; }
+      if (b) { VST.bufs.set(k, b); if (typeof nl2Preload === 'function') nl2Preload(b); if (VST.bufs.size > 300) VST.bufs.delete(VST.bufs.keys().next().value); UI.dirty = true; }
       else { VST.bufs.set(k, null); toast('VSTの音を作れませんでした: ' + (VST.errs.get(tr.id) || ''), 5000); }
     }
   } finally { VST.running = false; libStatus(''); }
@@ -8386,7 +8403,7 @@ async function vstEnsure(id, p) {
   const o = VST.open.get(id);
   if (o && o.cid === p.cid && o.state === (p.state || '')) return true;
   if (o) await vstCall({ op: 'close', id });
-  RT.ready.delete(id);
+  RT.ready.delete(id); VST_BASE.delete(id);
   let r = await vstCall({ op: 'open', id, path: p.path, cid: p.cid, state: p.state || '' });
   if (!r.ok) { const q = await vstRelocate(p); if (q) r = await vstCall({ op: 'open', id, path: p.path, cid: p.cid, state: p.state || '' }); }
   if (!r.ok) { VST.errs.set(id, r.error); VST.open.delete(id); return false; }
@@ -8494,6 +8511,7 @@ async function vstFxEdit(f) {
   let r;
   try {
     if (!(await vstEnsure(id, f.p))) { done(); toast('プラグインを開けませんでした: ' + (VST.errs.get(id) || ''), 6000); return; }
+    await vstBase(id);
     r = await vstCall({ op: 'edit', id });
   } finally { done(); }
   if (!r.ok) { toast(r.error === 'no editor' ? 'このプラグインには画面がありません' : 'プラグインの画面を開けませんでした: ' + r.error, 4000); return; }
@@ -8503,7 +8521,8 @@ async function vstFxEdit(f) {
 async function vstFxPull(f) {
   const id = 'f-' + f.id; if (!VST.open.has(id)) return;
   const r = await vstCall({ op: 'state', id }); if (!r.ok) return;
-  if (r.state !== (f.p.state || '')) { act(() => { f.p.state = r.state; }, { live: true }); VST.open.set(id, { cid: f.p.cid, state: r.state }); }
+  const ns = vstKeepState(id, r.state);
+  if (ns !== (f.p.state || '')) { act(() => { f.p.state = ns; }, { live: true }); VST.open.set(id, { cid: f.p.cid, state: ns }); }
 }
 window.addEventListener('focus', () => { for (const id of VST.editing) if (id.startsWith('f-')) { const f = allFx().find(x => 'f-' + x.id === id); if (f) vstFxPull(f); } });
 { const _fc = fxCard; fxCard = function (list, f, owner) {
@@ -8604,7 +8623,7 @@ setInterval(() => {
     // a track switched to 音声に固める: keep what was set in the plug-in window (e.g. VOGUE's Instrument mode lives only in its saved state)
     // before it stops streaming, or the baked sound would come from the old state
     const tr = P.tracks.find(t => t.id === s.id);
-    if (tr && vstHasPlug(tr)) vstPullState(tr).finally(() => { if (!RT.streams.has(s.key)) vstCall({ op: 'unstream', id: s.id }).then(vstKick); }); // stays open for baking
+    if (tr && vstHasPlug(tr)) vstSettle(tr.id, tr.inst.p).finally(() => { if (!RT.streams.has(s.key)) vstCall({ op: 'unstream', id: s.id }).then(vstKick); }); // stays open for baking
     else { VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); }
   }
 }, 700);
@@ -10505,8 +10524,9 @@ for (const k of ['reverb', 'shimmer']) {
    The track's instrument + effects + automation (before its own fader) are rendered once in the background.
    While frozen, the engine sees a light stand-in: an audio track with that one buffer and no effects.
    The fader, pan, mute/solo, sends and volume/pan automation stay live. Editing the track makes the freeze stale:
-   it then plays live again until "フリーズし直す". The rendered audio lives in memory only (not in the saved file);
-   after opening a project, frozen tracks are rendered again in the background. */
+   it then plays live again until "フリーズし直す". The rendered audio is not in the saved file: it is kept in this PC's
+   storage (IndexedDB 'frz:<track id>', with the track's signature), so reopening the app finds it there; only a freeze
+   whose track changed (or that is missing) is rendered again in the background. */
 const FRZ = new Map();          // track id -> { buf, from, len, sig }
 const FRZ_JOB = new Map();      // track id -> promise while rendering
 let FRZ_ONLY = null;            // during a freeze render: id -> the (neutral) track the offline engine should see
@@ -10514,7 +10534,8 @@ const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 's
 function frzSig(tr) {
   const o = {}; for (const k in tr) if (!FRZ_LIVE_KEYS.has(k)) o[k] = tr[k];
   const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
-  return JSON.stringify([o, au, P.bpm, P.tempo || null, P.num || 4]);
+  // a VST's state can be ~550k chars: sign it by its (memoized) hash
+  return JSON.stringify([o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
 }
 function frzState(tr) { // 'off' | 'ok' | 'stale' | 'busy'
   if (!tr.frz) return 'off'; if (FRZ_JOB.has(tr.id)) return 'busy';
@@ -10578,7 +10599,8 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
-    FRZ.set(tr.id, { buf, from, len, sig });
+    FRZ.set(tr.id, { buf, from, len, sig }); if (typeof nl2Preload === 'function') nl2Preload(buf);
+    frzKeep(tr.id, { buf, from, len, sig });
     return true;
   })();
   FRZ_JOB.set(tr.id, job);
@@ -10590,7 +10612,18 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     if (!quiet) toast(`「${tr.name}」をフリーズしました。音はそのままで、再生の重さがほぼゼロになります。編集したら右クリック →「フリーズし直す」`, 5000);
   }
 }
+// the frozen audio is kept on this PC (planar float32, exactly as rendered) so a restart does not render it all again
+async function frzKeep(id, f) {
+  try { const b = f.buf, ch = []; for (let c = 0; c < b.numberOfChannels; c++) ch.push(b.getChannelData(c).slice());
+    await idbPut('frz:' + id, { sig: f.sig, from: f.from, len: f.len, sr: b.sampleRate, ch }); } catch (e) { console.warn('freeze keep', e); }
+}
+async function frzLoad(t) {
+  try { const v = await idbGet('frz:' + t.id); if (!v || v.sig !== frzSig(t) || !v.ch || !v.ch.length || (typeof ac !== 'undefined' && ac && v.sr !== ac.sampleRate)) return false;
+    const b = new AudioBuffer({ numberOfChannels: v.ch.length, length: v.ch[0].length, sampleRate: v.sr }); v.ch.forEach((d, c) => b.copyToChannel(d, c));
+    FRZ.set(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig }); if (typeof nl2Preload === 'function') nl2Preload(b); return true; } catch (e) { console.warn('freeze load', e); return false; }
+}
 function unfreezeTrack(tr) {
+  idbDo('readwrite', st => st.delete('frz:' + tr.id));
   FRZ.delete(tr.id); SRC.delete('frz:' + tr.id);
   act(() => { delete tr.frz; }, { live: true });
   toast(`「${tr.name}」のフリーズを解除しました`);
@@ -10609,7 +10642,12 @@ let frzRefill = null;
 function frzRefillSoon() {
   if (frzRefill) return;
   frzRefill = setTimeout(async () => {
-    try { for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id)) await freezeTrack(t, { quiet: true }); } finally { frzRefill = null; }
+    try {
+      ensureAC(); let got = 0;
+      for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id) && await frzLoad(t)) got++;
+      if (got) { syncGraph(); renderHeads(); UI.dirty = true; }
+      for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id)) await freezeTrack(t, { quiet: true });
+    } finally { frzRefill = null; }
   }, 1500);
 }
 // a badge on frozen track headers
@@ -11611,8 +11649,8 @@ async function nativeRender({ from, to, tail = 0, sr }) {
   const why = natSongWhy(); if (why) throw new Error(why + 'はまだ新しいエンジンで扱えません');
   await ensureLibs(); await ensureDerivedAll();
   // the settings of plug-in windows that are open go into the song first
-  for (const t of P.tracks) { if (vstHasPlug(t)) await vstPullState(t); for (const f of t.fx || []) if (f.type === 'vst') await vstFxPull(f); }
-  for (const f of P.master.fx || []) if (f.type === 'vst') await vstFxPull(f);
+  for (const t of P.tracks) { if (vstHasPlug(t)) await vstSettle(t.id, t.inst.p); for (const f of t.fx || []) if (f.type === 'vst') await vstSettle('f-' + f.id, f.p); }
+  for (const f of P.master.fx || []) if (f.type === 'vst') await vstSettle('f-' + f.id, f.p);
   const stems = new Map();
   for (const tr of P.tracks) {
     if (tr.type === 'bus' || tr.type === 'lyric' || !natWhy(tr) || !tr.clips.some(c => !c.mute)) continue;
@@ -11799,7 +11837,7 @@ class RecParam {
 class RecNode {
   constructor(ctx, type, opts, params) {
     this._c = ctx; this._id = ctx._next++; this.context = ctx; this._t = type;
-    ctx._op(['n', this._id, type, opts || {}]);
+    ctx._op(['n', this._id, type, opts || {}]); if (ctx._reg) ctx._reg(this);
     for (const [k, v] of Object.entries(params || {})) this[k] = new RecParam(ctx, this, k, v);
     this._cc = 2; this._cm = 'max'; this._ci = 'speakers';
   }
@@ -11904,10 +11942,19 @@ class RecCtx {
    the audio path. The engine's frame counter is the clock (currentTime). */
 function nl2Wanted() { try { return localStorage.getItem('gdaw:natlive2') === '1'; } catch (e) { return false; } }
 function nl2Avail() { return typeof window !== 'undefined' && window.desktop && typeof window.desktop.vst === 'function' && typeof RecCtx === 'function'; }
-class LiveAnalyser { // meters read silence until the engine reports levels (later milestone)
-  constructor(c) { this.context = c; this.fftSize = 2048; this.smoothingTimeConstant = 0.8; this.frequencyBinCount = 1024; }
-  connect() {} disconnect() {}
-  getFloatTimeDomainData(a) { a.fill(0); } getByteTimeDomainData(a) { a.fill(128); } getFloatFrequencyData(a) { a.fill(-Infinity); } getByteFrequencyData(a) { a.fill(0); }
+// AnalyserNode: the engine measures the peak and energy of what reaches it (node type 'an') and reports them with the
+// clock every 100 ms. The time-domain data is made up from those two numbers: its largest sample is the peak and its
+// mean square is the energy, which is all the meters read. No spectrum yet.
+class LiveAnalyser extends (typeof RecNode === 'function' ? RecNode : class {}) {
+  constructor(c) { super(c, 'an', {}); this.fftSize = 2048; this.smoothingTimeConstant = 0.8; this.minDecibels = -100; this.maxDecibels = -30; }
+  get frequencyBinCount() { return this.fftSize / 2; }
+  getFloatTimeDomainData(a) {
+    const m = this._c._meters.get(this._id), n = a.length; if (!m || !n) { a.fill(0); return; }
+    const [pk, rms] = m, v = n > 1 ? Math.sqrt(Math.max(0, (n * rms * rms - pk * pk) / (n - 1))) : 0;
+    for (let i = 0; i < n; i++) a[i] = i & 1 ? -v : v; a[n - 1] = pk;
+  }
+  getByteTimeDomainData(a) { const f = new Float32Array(a.length); this.getFloatTimeDomainData(f); for (let i = 0; i < a.length; i++) a[i] = Math.max(0, Math.min(255, 128 + f[i] * 128)); }
+  getFloatFrequencyData(a) { a.fill(-Infinity); } getByteFrequencyData(a) { a.fill(0); }
 }
 class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
   constructor(sr, send) {
@@ -11916,37 +11963,71 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     this._t0 = 0; this._p0 = performance.now(); this._last = 0; this.baseLatency = 0; this.outputLatency = 0.05;
     this.onstatechange = null; this.listener = null;
     this._ready = new Promise(r => { this._go = r; }); // nothing goes out before the engine's graph exists
+    // nodes and buffers the page lets go of are let go in the engine too (Chrome collects them the same way); the
+    // engine reports finished sources so their onended runs
+    this._nodes = new Map(); this._meters = new Map(); this._gc = [];
+    this._finN = new FinalizationRegistry(id => { this._nodes.delete(id); this._gcq(['gc', id]); });
+    this._bw = new WeakMap(); this._cw = new WeakMap(); this._nb = 0; this._nc = 0;
+    this._finB = new FinalizationRegistry(id => this._gcq(['bx', id]));
+    this._finC = new FinalizationRegistry(id => this._gcq(['cx', id]));
+    this.fl = { n: 0, ms: 0, maxMs: 0, mb: 0, ops: 0 }; this._lane = Promise.resolve(); this._pre = new Map(); this._need = [];
   }
-  get currentTime() { const t = this._t0 + (performance.now() - this._p0) / 1000; return this._last = Math.max(this._last, t); }
+  _gcq(o) { this._gc.push(o); if (this._gc.length > 200) this._gcFlush(); else if (!this._gcT) this._gcT = setTimeout(() => this._gcFlush(), 1000); }
+  _gcFlush() { clearTimeout(this._gcT); this._gcT = null; if (!this._gc.length) return; const by = { gc: [], bx: [], cx: [] }; for (const [k, id] of this._gc.splice(0)) by[k].push(id); for (const k in by) if (by[k].length) this._op([k, ...by[k]]); }
+  _reg(n) { this._nodes.set(n._id, new WeakRef(n)); this._finN.register(n, n._id); }
+  // what came back with the clock: finished sources (onended) and meter levels
+  _report(o) {
+    for (const id of o.ended || []) { const n = this._nodes.get(id) && this._nodes.get(id).deref(); if (n && typeof n.onended === 'function') { try { n.onended({ target: n }); } catch (e) { console.warn(e); } } }
+    for (const [id, pk, rms] of o.taps || []) this._meters.set(id, [pk, rms]);
+    NL2.eng = o;
+  }
+  // the page's "now" runs AHEAD of what the engine plays by the time ops take to get there, so things scheduled at
+  // currentTime (a note, a fade, a declick ramp) reach the engine before they are due instead of landing in its past
+  get currentTime() { const t = this._t0 + (performance.now() - this._p0) / 1000 + LIVE_AHEAD; return this._last = Math.max(this._last, t); }
   set currentTime(v) {} // RecCtx's constructor sets it; the engine's clock rules
   clock(t) { this._t0 = t; this._p0 = performance.now(); } // the engine's time, from eng ltime
   _op(o) { this._q.push(o); if (!this._sched) { this._sched = true; queueMicrotask(() => { this._sched = false; this.flush(); }); } }
-  _buf(b) { if (!this.bufs.has(b)) { const id = this.bufs.size + 1; this.bufs.set(b, id); this._newB.push([id, b]); } return this.bufs.get(b); }
-  _curve(c) { if (!this.curves.has(c)) { const id = this.curves.size + 1; this.curves.set(c, id); this._newC.push([id, c]); } return this.curves.get(c); }
+  _buf(b) { let id = this._bw.get(b); if (!id) { id = ++this._nb; this._bw.set(b, id); this._finB.register(b, id); this._newB.push([id, b]); } else if (this._pre.has(id)) this._need.push(this._pre.get(id)); return id; }
+  // big buffers (freezes, rendered VST tracks, audio files) go over as soon as they exist, on their own lane, so the
+  // notes and fades queued behind them are not held up when playback starts (ops still wait for the ones they use)
+  preload(b) {
+    if (!b || this._bw.has(b)) return; const id = ++this._nb; this._bw.set(b, id); this._finB.register(b, id);
+    const p = this._lane = this._lane.then(async () => { await this._ready; await this._sendBuf(id, b); }).catch(e => console.warn('native live preload', e)).finally(() => this._pre.delete(id));
+    this._pre.set(id, p);
+  }
+  async _sendBuf(id, b) {
+    const n = b.length, d = new Float32Array(n * b.numberOfChannels); for (let c = 0; c < b.numberOfChannels; c++) d.set(b.getChannelData(c), c * n);
+    this.fl.mb += d.byteLength / 1048576; return this._send('lbuf', [id, b.sampleRate, b.numberOfChannels, n], d);
+  }
+  _curve(c) { let id = this._cw.get(c); if (!id) { id = ++this._nc; this._cw.set(c, id); this._finC.register(c, id); this._newC.push([id, c]); } return id; }
   // buffers and curves first (the ops point at them), then the ops, in order; one batch at a time
   flush() {
     if (this._flushing) return this._flushing.then(() => this._q.length && this.flush());
-    const B = this._newB.splice(0), C = this._newC.splice(0), ops = this._q.splice(0);
+    const B = this._newB.splice(0), C = this._newC.splice(0), ops = this._q.splice(0), need = this._need.splice(0);
     if (!B.length && !C.length && !ops.length) return Promise.resolve();
     return this._flushing = (async () => {
+      const t0 = performance.now();
       try {
         await this._ready;
-        for (const [id, b] of B) {
-          const n = b.length, d = new Float32Array(n * b.numberOfChannels); for (let c = 0; c < b.numberOfChannels; c++) d.set(b.getChannelData(c), c * n);
-          await this._send('lbuf', [id, b.sampleRate, b.numberOfChannels, n], d);
-        }
+        for (const [id, b] of B) await this._sendBuf(id, b);
+        if (need.length) await Promise.all(need);
         for (const [id, c] of C) await this._send('lcurve', [id, c.length], Float32Array.from(c));
         if (ops.length) await this._send('lops', [JSON.stringify(ops)]);
-      } finally { this._flushing = null; }
+      } finally {
+        this._flushing = null;
+        const ms = performance.now() - t0, f = this.fl; f.n++; f.ms += ms; if (ms > f.maxMs) f.maxMs = ms; f.ops += ops.length;
+      }
     })();
   }
   createAnalyser() { return new LiveAnalyser(this); }
   createMediaStreamDestination() { return { stream: null, connect() {}, disconnect() {} }; }
-  decodeAudioData(ab) { return (nl2Dec || (nl2Dec = new OfflineAudioContext(2, 1, this.sampleRate))).decodeAudioData(ab); }
+  decodeAudioData(ab, ok, bad) { const p = (nl2Dec || (nl2Dec = new OfflineAudioContext(2, 1, this.sampleRate))).decodeAudioData(ab).then(b => { this.preload(b); return b; }); if (ok || bad) p.then(ok, bad); return p; }
   close() { return this._send('live', [0]); }
   setSinkId() { return Promise.resolve(); } // the engine plays on the default output device
 }
 let nl2Dec = null;
+function nl2Preload(b) { if (NL2.ctx && b) NL2.ctx.preload(b); }
+const LIVE_AHEAD = 0.15; // s
 // the engine's live graph, started at the sound card's rate; returns the context `ac` becomes, or null (old path)
 function nl2Ctx() {
   if (!nl2Wanted() || !nl2Avail()) return null;
@@ -11958,19 +12039,32 @@ function nl2Ctx() {
   NL2.ctx = c;
   (async () => {
     const o = await send('out'); if (!o || !o.ok) { NL2.err = (o && o.error) || 'no output'; return; }
-    const sr = o.o && o.o.sr;
+    const sr = o.o && o.o.sr; NL2.sr = sr || 0; if (o.o && o.o.lat) c.outputLatency = o.o.lat;
     if (sr && Math.abs(sr - c.sampleRate) > 0.5) { // the sound card runs at another rate: start over at its rate
       try { localStorage.setItem('gdaw:nl2sr', String(sr)); } catch (e) {}
-      c = new LiveCtx(sr, send); NL2.ctx = c; ac = c; LG = null; liveSig = ''; loadWorklet(c).then(() => syncGraph());
+      c = new LiveCtx(sr, send); NL2.ctx = c; if (o.o.lat) c.outputLatency = o.o.lat; ac = c; LG = null; liveSig = ''; loadWorklet(c).then(() => syncGraph());
     }
     const lv = await send('live', [c.sampleRate]); if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; return; }
     c._go();
-    const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && r.ok) c.clock(r.t); setTimeout(poll, 100); };
+    try { for (const f of FRZ.values()) if (f && f.buf) c.preload(f.buf); } catch (e) {}
+    const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
     poll();
   })();
   return c;
 }
-const NL2 = { ctx: null, err: '', sr: 0 };
+// NL2.mute(true): the engine keeps playing but sends silence (measuring on the user's PC without sound);
+// NL2.stat(): what to look at when it does not sound right
+const NL2 = { ctx: null, err: '', sr: 0, eng: null,
+  mute(on) { return window.desktop.vst({ op: 'eng', cmd: 'lmute', args: [on ? 1 : 0] }); },
+  // each track's meter as the engine measures it: { name: [peak, rms] } (a track playing with 0 here is not reaching the engine)
+  trackMeters() { const c = NL2.ctx, o = {}; if (!c || typeof MT === 'undefined' || !MT.an) return o;
+    for (const [id, m] of MT.an) { const tr = P.tracks.find(t => t.id === id); o[(tr && tr.name) || id] = c._meters.get(m.an._id) || [0, 0]; } return o; },
+  // why a track might be silent: its kind, freeze, plug-in renders ready, live plug-in stream
+  why(name) { const tr = P.tracks.find(t => t.name === name || t.id === name); if (!tr) return null;
+    const o = { type: tr.type, inst: tr.inst && tr.inst.type, mute: !!tr.mute, clips: tr.clips.length, frz: typeof frzState === 'function' ? frzState(tr) : '?', frzOn: !!tr.frz };
+    if (typeof vstHasPlug === 'function' && vstHasPlug(tr)) { o.rt = rtOn(tr); const ks = tr.clips.filter(c => c.notes && !c.mute).map(c => vstKey(tr, c)); o.vstReady = ks.filter(k => VST.bufs.get(k) && VST.bufs.get(k) !== 'empty').length; o.vstClips = ks.length; o.vstPending = ks.filter(k => VST.pending.has(k)).length; o.vstErr = VST.errs.get(tr.id) || ''; }
+    const c = NL2.ctx; if (c) { o.preloadPending = c._pre.size; } return o; },
+  stat() { const c = NL2.ctx; return { err: NL2.err, sr: NL2.sr, flush: c && c.fl, queued: c && c._q.length, nodesJs: c && c._nodes.size, eng: NL2.eng && NL2.eng.st, dry: NL2.eng && NL2.eng.dry, lag_ms: NL2.eng && NL2.eng.lag_ms, devbuf_ms: NL2.eng && NL2.eng.devbuf_ms, unsupportedJs: c && c.unsupported && [...c.unsupported] }; } };
 
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
@@ -12362,7 +12456,7 @@ async function appUpdate(manual) {
   if (r.needZip) { toast('大きめの更新があります。今回だけZIPをダウンロードして入れ直してください。' + (r.note ? '（' + r.note + '）' : ''), 9000); return; }
   if (r.updated) {
     const msg = '新しいバージョンを入れました。' + (r.note ? '\n\n' + r.note : '') + '\n\n今すぐ切り替えますか？（あとでアプリを開き直しても切り替わります）';
-    if (confirm(msg)) window.desktop.reloadPage(); else toast('次に開いたときに新しいバージョンになります', 4000);
+    if (confirm(msg)) { try { await autosave(); localStorage.setItem('gdaw:autorestore', String(Date.now())); } catch (e) {} window.desktop.reloadPage(); } else toast('次に開いたときに新しいバージョンになります', 4000);
   }
 }
 setTimeout(() => appUpdate(false), 6000);
