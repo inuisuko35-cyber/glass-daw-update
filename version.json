@@ -1,8 +1,8 @@
 {
- "build": 202612070649,
- "sha256": "e423fd057c4bef9005086277ebc815a20a60acef5a852d4e62e073f5d3c860e5",
+ "build": 202612070758,
+ "sha256": "89b21102e088ac7c0bc4d0ed7b4cacc55537c80845d96ce6250a262313c07b4e",
  "shell": 2,
- "note": "VSTの音作りで、VOGUEなどの音源が読み込み中だと曲の頭が無音になる問題を修正（自動で作り直す）",
+ "note": "タイムラインとピアノロールのスクロール・拡大縮小を軽く（スクロール位置を何千回も聞き直していたのを修正）",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",

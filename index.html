@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070649">
+<meta name="gd-build" content="202612070758">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -3793,6 +3793,21 @@ function fixFades(c) { c.fi = clamp(c.fi, 0, c.len); c.fo = clamp(c.fo, 0, c.len
 
 /* ============ timeline canvas ============ */
 const tl = $('#tl'), cv = $('#cv'), cx = cv.getContext('2d'), spacer = $('#spacer');
+// reading scrollLeft/scrollTop forces the browser to redo the layout when anything changed since the last read;
+// tX/laneY/rX... read them thousands of times per redraw. Remember them until the element scrolls, is scrolled
+// by code, or a new frame starts.
+const SCROLL_CACHES = [];
+function scrollCache(el) {
+  const dl = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollLeft'), dt = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+  let L = null, T = null; const inv = () => { L = T = null; };
+  Object.defineProperty(el, 'scrollLeft', { configurable: true, get() { return L ?? (L = dl.get.call(el)); }, set(v) { dl.set.call(el, v); L = null; } });
+  Object.defineProperty(el, 'scrollTop', { configurable: true, get() { return T ?? (T = dt.get.call(el)); }, set(v) { dt.set.call(el, v); T = null; } });
+  for (const k of ['scrollTo', 'scrollBy', 'scrollIntoView']) { const f = el[k]; el[k] = function () { const r = f.apply(el, arguments); inv(); return r; }; }
+  el.addEventListener('scroll', inv, { passive: true });
+  SCROLL_CACHES.push(inv);
+}
+function scrollFresh() { for (const f of SCROLL_CACHES) f(); }
+scrollCache(tl);
 let W = 0, Hh = 0, DPR = 1;
 const FONT = getComputedStyle(document.body).fontFamily, FONT_MONO = getComputedStyle(document.body).getPropertyValue('--f-mono');
 function layout() {
@@ -3991,7 +4006,10 @@ function drawClip(cl, tr, x, y, w, h, sel) {
 }
 
 /* ============ timeline interaction ============ */
-function localXY(e) { const r = tl.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+// the element's box, read once per frame (each read after a DOM change forces a layout; pointermove fires many times a frame)
+function rectCache(el) { let r = null; SCROLL_CACHES.push(() => { r = null; }); window.addEventListener('resize', () => { r = null; }); return () => r || (r = el.getBoundingClientRect()); }
+const tlRect = rectCache(tl);
+function localXY(e) { const r = tlRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
 function hit(x, y) {
   const lane = yLane(y), tr = P.tracks[lane];
   if (!tr) return { lane };
@@ -5058,6 +5076,7 @@ const R = { navTick: 0, pen: true, velOn: true, hov: null, ghost: true, open: fa
 const SCALES = { major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10], harm: [0, 2, 3, 5, 7, 8, 11], dorian: [0, 2, 3, 5, 7, 9, 10], mixo: [0, 2, 4, 5, 7, 9, 10], penta: [0, 3, 5, 7, 10], mpenta: [0, 2, 4, 7, 9], blues: [0, 3, 5, 6, 7, 10] };
 const SCALE_NAMES = [['minor', 'マイナー'], ['major', 'メジャー'], ['harm', 'ハーモニックマイナー'], ['dorian', 'ドリアン'], ['mixo', 'ミクソリディアン'], ['penta', 'マイナーペンタ'], ['mpenta', 'メジャーペンタ'], ['blues', 'ブルース']];
 const rollEl = $('#roll'), rcv = $('#rcv'), rcx = rcv.getContext('2d'), rsc = $('#rsc'), rsp = $('#rsp');
+scrollCache(rsc);
 const keyRoot = () => NOTE_NAMES.indexOf(P.key.split(':')[0]);
 function inScale(p) { if (P.key === 'none') return true; const [k, m] = P.key.split(':'); const root = NOTE_NAMES.indexOf(k); return (SCALES[m] || SCALES.minor).includes(((p - root) % 12 + 12) % 12); }
 // scale snap: nearest note in the key (dir = +1/-1 steps to the next one in that direction)
@@ -5274,7 +5293,8 @@ function rollTool(kind) {
   }, { live: true });
   R.dirty = true;
 }
-function rPos(e) { const r = rsc.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+const rscRect = rectCache(rsc);
+function rPos(e) { const r = rscRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
 rsc.addEventListener('pointerdown', e => {
   if (e.button !== 0) return; const f = rollClip(); if (!f) return;
   const { x, y } = rPos(e); if (x >= rsc.clientWidth || y >= rsc.clientHeight) return;
@@ -12068,6 +12088,7 @@ function setLite(on, quietly) {
 $('#liteBtn').onclick = () => setLite(!UI.lite);
 function frame(now) {
   requestAnimationFrame(frame);
+  scrollFresh();
   if (UI.lite && (++fcount & 1)) return;
   const pos = curPos();
   // only touch the DOM when the text changes: rewriting the same text every frame makes the page re-layout 60 times a second while idle
