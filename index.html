@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070826">
+<meta name="gd-build" content="202612070842">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1843,9 +1843,9 @@ class VstIO extends AudioWorkletProcessor{
     let song=this.pos;if(this.playing){let ps=null;const t=f0/sampleRate;for(const x of this.pass)if(x[0]<=t+1e-6)ps=x[1];if(ps===null&&this.pass.length)ps=this.pass[0][1];song=ps===null?this.pos:t-ps}
     const prm=[];for(const a of this.au)if(a.pts&&a.pts.length)prm.push([a.pid,this.auAt(a.pts,song)]);
     m.ev=ev;m.prm=prm;m.song=song;m.bpm=this.bpm;m.playing=this.playing;st.sent++;
-    if(m.L)this.vp.postMessage(m,[m.L.buffer,m.R.buffer]);else this.vp.postMessage(m);return true}
+    this.vp.postMessage(m);return true} // copied, not transferred: the app's main-process port may not take transferred buffers
   flush(){const m={t:'in',f:this.f0,n:this.B};
-    if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)){if(this.hasIn){this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}}
+    if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)){}
       else if(this.hasIn){const M=this.N-1,s0=this.f0+this.lat;for(let k=0;k<this.B;k++){const j=(s0+k)&M;this.rL[j]=this.bL[k];this.rR[j]=this.bR[k]}}} // a skipped effect block plays dry, not silent
     else if(this.hasIn){m.L=this.bL;m.R=this.bR;this.port.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}else this.port.postMessage(m)}
   process(ins,outs){const o=outs[0],i=ins[0],n=o[0].length,f=currentFrame;
@@ -8430,7 +8430,8 @@ function rtStuck(s) {
   s.stuck = (s.stuck || 0) + 1; console.warn('VST stream stuck', s.key, s.stuck);
   if (s.offline || !RT.streams.has(s.key)) return;
   if (s.stuck <= 2 && rtDirectOk()) { s.gen = ++RT.gen; window.desktop.vstPort({ id: s.id, k: s.key + '#' + s.gen }); return; }
-  if (s.direct) { s.direct = false; s.node.port.postMessage({ t: 'undirect' }); rtStart(s); }
+  // (the counters came from the audio thread's direct window; the old path counts its own from zero, or it would wait forever)
+  if (s.direct) { s.direct = false; s.sent = s.got = 0; s.node.port.postMessage({ t: 'undirect' }); rtStart(s); }
 }
 function rtDrop(s) { try { if (s.direct) s.node.port.postMessage({ t: 'bye' }); s.node.port.onmessage = null; s.node.disconnect(); } catch (e) {} if (RT.streams.get(s.key) === s) RT.streams.delete(s.key); }
 function rtSend(s, d) {
