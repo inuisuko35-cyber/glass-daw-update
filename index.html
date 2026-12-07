@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070105">
+<meta name="gd-build" content="202612070526">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1854,7 +1854,27 @@ class VstIO extends AudioWorkletProcessor{
     if(this.vp&&f-this.stAt>sampleRate/2){this.stAt=f;this.port.postMessage(this.st)}
     const M=this.N-1,oR=o[1]||o[0];for(let s=0;s<n;s++){const j=(f+s)&M;o[0][s]=this.rL[j];oR[s]=this.rR[j];this.rL[j]=0;this.rR[j]=0}
     this.next=f+n;return true}}
-registerProcessor('gd-vst',VstIO);`;
+registerProcessor('gd-vst',VstIO);
+// live mode of the native engine (natlive.js): the page's mix goes to the helper in blocks tagged with their song position
+class ExtIO extends AudioWorkletProcessor{
+  constructor(o){super();const p=(o&&o.processorOptions)||{};this.B=p.block||512;this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B);this.fill=0;this.f0=-1;
+    this.vp=null;this.pass=[];this.playing=false;this.pos=0;this.lat=0;this.st={t:'st',sent:0,got:0,ok:0};this.stAt=0;this.dead=false;
+    this.port.onmessage=e=>{const d=e.data;
+      if(d.t==='port'){this.vp=d.port;this.vp.onmessage=x=>{this.st.got++;if(x.data&&x.data.ok)this.st.ok++};if(this.vp.start)this.vp.start()}
+      else if(d.t==='tp'){if(d.playing){this.playing=true;this.pass.push([d.at,d.pass]);if(this.pass.length>8)this.pass.shift()}else{this.playing=false;this.pass.length=0;this.pos=d.pos||0}this.lat=d.lat||0}
+      else if(d.t==='bye'){this.dead=true;if(this.vp){try{this.vp.close()}catch(x){}this.vp=null}}}}
+  flush(){if(!this.vp)return;const st=this.st;if(st.sent-st.got>16){return} // the helper is far behind: drop this block
+    const t=this.f0/sampleRate;let song=this.pos,pl=this.playing;
+    if(pl){let ps=null;for(const x of this.pass)if(x[0]<=t+1e-6)ps=x[1];if(ps===null&&this.pass.length)ps=this.pass[0][1];if(ps===null)pl=false;else song=t-ps-this.lat}
+    const m={t:'in',f:this.f0,n:this.B,L:this.bL,R:this.bR,song,playing:pl,bpm:120};st.sent++;
+    this.vp.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}
+  process(ins,outs){if(this.dead)return false;const i=ins[0],f=currentFrame,n=outs[0][0].length;
+    if(this.fill===0)this.f0=f;
+    if(i&&i.length){this.bL.set(i[0],this.fill);this.bR.set(i[1]||i[0],this.fill)}else{this.bL.fill(0,this.fill,this.fill+n);this.bR.fill(0,this.fill,this.fill+n)}
+    this.fill+=n;if(this.fill>=this.B){this.flush();this.fill=0}
+    if(f-this.stAt>sampleRate){this.stAt=f;this.port.postMessage(this.st)}
+    return true}}
+registerProcessor('gd-ext',ExtIO);`;
 // a data: URL (not blob:) so it also loads when the page is opened straight from a file (file://)
 const WORKLET_URL = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(WORKLET_SRC);
 const wkReady = new WeakSet();
@@ -6631,6 +6651,7 @@ async function openAudioSettings() {
       <div class="row"><span>録音のずれ補正<small>（自動 ${autoLatencyMs()} ms に足す量）</small></span><div class="adj"><input type="range" class="lat" min="-100" max="200" step="1" value="${AS.adj}"><output>${AS.adj > 0 ? '+' : ''}${AS.adj} ms</output></div></div>
       <div class="row"><span>処理の余裕<small>（変えたらアプリを再起動）</small></span><div class="seg lh"><button data-v="interactive"${AS.lh === 'interactive' ? ' class="on"' : ''}>遅れが少ない</button><button data-v="balanced"${AS.lh === 'balanced' ? ' class="on"' : ''}>ふつう</button><button data-v="playback"${AS.lh === 'playback' ? ' class="on"' : ''}>音が途切れにくい</button></div></div>
       ${typeof RT_LATS !== 'undefined' && rtAvail() ? `<div class="row"><span>VSTの余裕<small>（Vitalなどが途切れるときは自動で増えます）</small></span><div class="seg vlat">${RT_LATS.map(v => `<button data-v="${v}"${v === RT_LAT ? ' class="on"' : ''}>約${Math.round(v / 44.1)}ms</button>`).join('')}</div></div>` : ''}
+      ${typeof nlAvail === 'function' && nlAvail() ? `<div class="row"><span>VSTを新しいエンジンで鳴らす<small>（試験中・再生が軽くなります。書き出しは今まで通り）</small></span><div class="seg nlv"><button data-v="0"${!nlWanted() ? ' class="on"' : ''}>オフ</button><button data-v="1"${nlWanted() ? ' class="on"' : ''}>オン</button></div></div>` : ''}
       ${typeof setFastVoice === 'function' ? `<div class="row"><span>高速シンセエンジン（WASM）<small>（シンセの1音をRustでまとめて鳴らす。音がおかしいときだけ切る）</small></span><div class="seg fv"><button data-v="1"${!FULLV_OFF ? ' class="on"' : ''}>使う</button><button data-v="0"${FULLV_OFF ? ' class="on"' : ''}>使わない</button></div></div>` : ''}
       <div class="note">録った音がビートより遅れて聞こえるときは「ずれ補正」を右へ、早いときは左へ。音がブツブツ途切れるときは「処理の余裕」を右へ。今のサンプルレート：${ac ? ac.sampleRate : '-'} Hz</div>
       <div class="acts"><button class="pri done">閉じる</button></div>`;
@@ -6641,6 +6662,7 @@ async function openAudioSettings() {
     card.querySelector('.test').onclick = async e => { if (asPrev) { asStopPreview(); e.target.textContent = 'テスト'; meter.style.width = '0'; return; } if (await asStartPreview(meter)) e.target.textContent = '止める'; };
     card.querySelectorAll('.seg.mon button').forEach(b => b.onclick = () => { AS.mon = b.dataset.v === '1'; asSave('monitor', AS.mon ? '1' : '0'); card.querySelectorAll('.seg.mon button').forEach(x => x.classList.toggle('on', x === b)); });
     card.querySelectorAll('.seg.vlat button').forEach(bt => bt.onclick = () => { RT_LAT = Number(bt.dataset.v); RTH.calm = Date.now() + 4000; asSave('vlat', RT_LAT); card.querySelectorAll('.seg.vlat button').forEach(x => x.classList.toggle('on', x === bt)); syncGraph(); if (T.playing) play(); });
+    card.querySelectorAll('.seg.nlv button').forEach(b => b.onclick = () => { asSave('natlive', b.dataset.v); card.querySelectorAll('.seg.nlv button').forEach(x => x.classList.toggle('on', x === b)); NL.warned = false; NL.failSig = ''; nlSync(); toast(b.dataset.v === '1' ? 'VSTを新しいエンジンで鳴らします（試験中）' : '今までの方法に戻しました', 2500); });
     card.querySelectorAll('.seg.lh button').forEach(b => b.onclick = () => { AS.lh = b.dataset.v; asSave('lh', AS.lh); card.querySelectorAll('.seg.lh button').forEach(x => x.classList.toggle('on', x === b)); toast('次にアプリを起動したときから変わります', 2500); });
     const lat = card.querySelector('.lat'); lat.oninput = () => { AS.adj = Number(lat.value); lat.nextElementSibling.textContent = (AS.adj > 0 ? '+' : '') + AS.adj + ' ms'; }; lat.onchange = () => { asSave('latAdj', AS.adj); lat.blur(); };
     lat.ondblclick = () => { lat.value = 0; lat.oninput(); lat.onchange(); };
@@ -8263,7 +8285,7 @@ if (rtAvail()) window.desktop.onVstAudio(o => {
 // thread, and from then on blocks travel audio thread <-> main process without this page's main thread
 const rtDirectOk = () => rtAvail() && typeof window.desktop.vstPort === 'function' && (() => { try { return localStorage.getItem('gdaw:vdirect') !== '0'; } catch (e) { return true; } })();
 window.addEventListener('message', e => {
-  const k = e.data && e.data.gdVstPort; if (!k || !e.ports || !e.ports[0]) return;
+  const k = e.data && e.data.gdVstPort; if (!k || !e.ports || !e.ports[0] || String(k).startsWith('__ext#')) return; // (the engine's live port: natlive.js)
   const h = k.lastIndexOf('#'), s = RT.streams.get(k.slice(0, h));
   if (!s || s.gen !== Number(k.slice(h + 1)) || s.offline) { try { e.ports[0].close(); } catch (x) {} return; }
   // notes already queued for the old path move over first, then the port
@@ -11563,6 +11585,137 @@ async function nativeRender({ from, to, tail = 0, sr }) {
   if (!isMix || !natOn() || !natAvail()) return _ro(o);
   try { const t0 = performance.now(); const b = await nativeRender(o); console.log('native export', ((performance.now() - t0) / 1000).toFixed(1) + ' s'); return b; }
   catch (e) { console.warn('native export', e); libStatus(''); toast('新しいエンジンでは書き出せなかったので、今までの方法で書き出します（' + e.message + '）', 7000); return _ro(o); }
+}; }
+
+/* ============ live playback through the native engine (opt-in: localStorage gdaw:natlive = 1) ============
+   While composing, the VST tracks are played by the engine inside the helper (gd-engine), which also drives the speakers.
+   Everything else still plays here; its mix (before the master) goes to the engine as one stream through the
+   'gd-ext' worklet and is added there, a fixed buffer later. Before, every plug-in's audio went page -> helper -> page
+   every block; now only one stream per song leaves the page, and none comes back.
+   The page stays the transport: each block it sends carries the song position, and the engine follows it.
+   Export is not affected (it keeps the verified path). If anything fails, the page plays everything itself as before. */
+const NL = { tracks: new Set(), node: null, ready: false, loading: null, planSig: '', mixSig: '', gen: 0, err: '', delay: 2048, warned: false };
+const nlWanted = () => { try { return localStorage.getItem('gdaw:natlive') === '1'; } catch (e) { return false; } };
+const nlAvail = () => typeof rtAvail === 'function' && rtAvail() && typeof rtDirectOk === 'function' && rtDirectOk();
+// a track the engine can play live: a VST instrument, only VST effects, straight to the master, no sends
+function nlTrackOk(tr) {
+  if (tr.type !== 'midi' || !rtOn(tr) || natWhy(tr)) return false;
+  if (typeof frzState === 'function' && frzState(tr) === 'ok') return false; // a frozen track plays its copy
+  if (groupOf(tr)) return false;
+  if (Object.values(tr.sends || {}).some(db => db > -60)) return false;
+  return (tr.fx || []).every(f => !f.on || vstFxOn(f));
+}
+// the song: the master must be plain (its fader is applied by the engine, after both halves are added)
+function nlSongOk() {
+  if ((P.master.fx || []).some(f => f.on)) return false;
+  if (P.master.auto && Object.values(P.master.auto).some(a => a && a.length)) return false;
+  return true;
+}
+const nlActive = () => nlWanted() && nlAvail() && NL.ready && NL.tracks.size > 0;
+
+// ---- the page's graph without the engine's tracks; its master input goes to the engine instead of the speakers
+{ const _bg = buildGraph; buildGraph = function (ctx, o = {}) {
+  if (!(typeof ac !== 'undefined' && ctx === ac) || !nlActive()) return _bg(ctx, o);
+  const all = P.tracks; P.tracks = all.filter(t => !NL.tracks.has(t.id));
+  let G; try { G = _bg(ctx, o); } finally { P.tracks = all; }
+  try { G.master.fader.disconnect(ctx.destination); } catch (e) {}
+  const n = nlNode(ctx); if (n) { G.master.inp.connect(n); G.nlExt = n; }
+  setClickLat('vst', ((G.vstLat || 0) + NL.delay) / ctx.sampleRate); // the metronome waits for the engine's buffer too
+  return G;
+}; }
+// the worklet that hands the page's mix to the helper (direct port, like a VST stream)
+function nlNode(ctx) {
+  if (!wkReady.has(ctx)) return null;
+  if (NL.node && NL.node.context === ctx) return NL.node;
+  const node = new AudioWorkletNode(ctx, 'gd-ext', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', processorOptions: { block: 512 } });
+  node.connect(ctx.destination); // it must be pulled; it outputs silence
+  node.port.onmessage = e => { const d = e.data; if (d && d.t === 'st') NL.st = d; };
+  NL.node = node; NL.gen++;
+  window.desktop.vstPort({ id: '__ext', k: '__ext#' + NL.gen });
+  nlTp(true);
+  return node;
+}
+// its port arrives like a VST port (the VST code leaves '__ext#' ports alone)
+window.addEventListener('message', e => {
+  const k = e.data && e.data.gdVstPort; if (!k || !String(k).startsWith('__ext#')) return;
+  if (!NL.node || String(k) !== '__ext#' + NL.gen || !e.ports || !e.ports[0]) { try { e.ports[0].close(); } catch (x) {} return; }
+  NL.node.port.postMessage({ t: 'port', port: e.ports[0] }, [e.ports[0]]); nlTp(true);
+});
+// the transport, as the VST streams get it (rtTpMsg), plus how late the page's own mix already is (its VST compensation)
+function nlTp(force) {
+  if (!NL.node) return;
+  const m = rtTpMsg(); m.lat = (LG && LG.vstLat ? LG.vstLat : 0) / ac.sampleRate;
+  const sig = JSON.stringify(m); if (!force && sig === NL.tpSig) return; NL.tpSig = sig; NL.node.port.postMessage(m);
+}
+{ const _pl = play; play = function () { const r = _pl.apply(this, arguments); nlTp(); return r; }; }
+{ const _pu = pump; pump = function () { const r = _pu.apply(this, arguments); nlTp(); return r; }; }
+{ const _pa = pause; pause = function () { const r = _pa.apply(this, arguments); nlTp(); return r; }; }
+
+// ---- the engine side: plan of the engine's tracks, loaded into the helper; mixer moves go as eng_mix
+function nlPlan(sr) {
+  const tracks = P.tracks.filter(t => NL.tracks.has(t.id));
+  const { plan } = nativePlan({ sr, tracks });
+  plan.master.fx = [];
+  const plugs = {};
+  for (const p of plan.plugs) plugs[p.n] = p.key.startsWith('inst:') ? p.key.slice(5) : 'f-' + p.key.slice(3); // the live instances the page uses
+  return { plan, plugs };
+}
+function nlMix() { return JSON.stringify({ master: db2g(P.master.vol), tracks: P.tracks.filter(t => NL.tracks.has(t.id)).map(t => ({ id: t.id, g: trackGain(t), pan: t.pan || 0 })) }); }
+async function nlLoad() {
+  const sr = ac.sampleRate, { plan, plugs } = nlPlan(sr);
+  for (const tr of P.tracks) if (NL.tracks.has(tr.id)) {
+    if (!(await vstEnsure(tr.id, tr.inst.p))) throw new Error('VSTを開けませんでした');
+    for (const f of tr.fx) if (vstFxOn(f) && !(await vstEnsure('f-' + f.id, f.p))) throw new Error('VSTエフェクトを開けませんでした');
+  }
+  let r = await vstCall({ op: 'eng', cmd: 'out' }); if (!r.ok) throw new Error(r.error);
+  if (r.o && r.o.sr && Math.abs(r.o.sr - sr) > 0.5) throw new Error('サウンドの設定が ' + r.o.sr + ' Hz（Glass DAW は ' + sr + ' Hz）');
+  r = await vstCall({ op: 'eng', cmd: 'ext', args: [NL.delay] }); if (!r.ok) throw new Error(r.error);
+  r = await vstCall({ op: 'eng', cmd: 'load', plan: JSON.stringify(plan), files: [], sr, offline: false, plugs }); if (!r.ok) throw new Error(r.error);
+  await vstCall({ op: 'eng', cmd: 'mix', args: [nlMix()] });
+}
+// which tracks go to the engine; (re)loads when they or their notes change
+function nlPlanSig() {
+  return JSON.stringify([...NL.tracks].sort().map(id => { const t = P.tracks.find(x => x.id === id); return t ? [id, t.inst.p.cid, t.inst.p.vol, t.fx.map(f => [f.id, f.on, f.p && f.p.cid]), t.clips.map(c => [c.start, c.mute, c.notes])] : id; }).concat([JSON.stringify(tmap())]));
+}
+async function nlSync() {
+  if (NL.loading) return;
+  const want = nlWanted() && nlAvail() && nlSongOk() && typeof ac !== 'undefined' && ac;
+  const ids = new Set(want ? P.tracks.filter(nlTrackOk).map(t => t.id) : []);
+  const same = ids.size === NL.tracks.size && [...ids].every(i => NL.tracks.has(i));
+  if (!ids.size) { if (NL.ready || NL.tracks.size) await nlOff(); return; }
+  const sig = (NL.tracks = ids, nlPlanSig());
+  if (!NL.ready && sig === NL.failSig) return; // it failed with exactly this song: wait until something changes
+  if (same && NL.ready && sig === NL.planSig) {
+    const m = nlMix(); if (m !== NL.mixSig) { NL.mixSig = m; vstCall({ op: 'eng', cmd: 'mix', args: [m] }); }
+    return;
+  }
+  NL.loading = (async () => {
+    try {
+      await nlLoad(); NL.planSig = sig; NL.mixSig = nlMix(); NL.failSig = '';
+      const was = NL.ready; NL.ready = true; NL.err = '';
+      if (!was || !same) { liveSig = ''; if (typeof syncGraph === 'function') syncGraph(); else rebuildLive(); }
+    } catch (e) {
+      console.warn('native live', e); NL.err = e.message; await nlOff(); NL.failSig = sig;
+      if (!NL.warned) { NL.warned = true; toast('新しいエンジンで再生できなかったので、今までの方法で再生します（' + e.message + '）', 7000); }
+    }
+  })().finally(() => { NL.loading = null; });
+}
+async function nlOff() {
+  const was = NL.ready; NL.ready = false; NL.tracks = new Set(); NL.planSig = '';
+  try { await vstCall({ op: 'eng', cmd: 'ext', args: [0] }); await vstCall({ op: 'eng', cmd: 'unload' }); } catch (e) {}
+  if (NL.node) { try { NL.node.port.postMessage({ t: 'bye' }); NL.node.disconnect(); } catch (e) {} NL.node = null; }
+  if (was) { liveSig = ''; if (typeof syncGraph === 'function') syncGraph(); else rebuildLive(); }
+}
+setInterval(() => { if (nlWanted() || NL.ready) nlSync(); nlTp(); }, 250);
+
+// the graph is rebuilt when tracks move between the page and the engine
+{ const _gs = graphSig; graphSig = function () { return _gs() + (nlActive() ? '|nl:' + [...NL.tracks].sort().join(',') : ''); }; }
+// playing the keyboard on an engine track: straight into the engine
+{ const _pn = playNote; playNote = function (ctx, out, tr, pitch, vel, t0, dur, list) {
+  if (!(nlActive() && NL.tracks.has(tr.id) && typeof ac !== 'undefined' && ctx === ac)) return _pn(ctx, out, tr, pitch, vel, t0, dur, list);
+  const wait = Math.max(0, ((t0 || 0) - ctx.currentTime) * 1000);
+  setTimeout(() => vstCall({ op: 'eng', cmd: 'note', args: [tr.id, 1, pitch, vel] }), wait);
+  setTimeout(() => vstCall({ op: 'eng', cmd: 'note', args: [tr.id, 0, pitch, 0] }), wait + Math.min(dur || 0.5, 8) * 1000);
 }; }
 
 /* ============ top bar wiring ============ */
