@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070758">
+<meta name="gd-build" content="202612070826">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1816,7 +1816,8 @@ class VstIO extends AudioWorkletProcessor{
     this.vp=null;this.q=[];this.pass=[];this.playing=false;this.pos=0;this.bpm=120;this.au=[];this.st={t:'st',sent:0,got:0,late:0,skip:0,bad:0,fail:0};this.okSeen=false;this.stAt=0;
     this.port.onmessage=e=>{const d=e.data;
       if(d.t==='out')this.out(d,false);
-      else if(d.t==='port'){this.vp=d.port;this.vp.onmessage=x=>this.out(x.data,true);if(this.vp.start)this.vp.start()}
+      else if(d.t==='port'){if(this.vp){try{this.vp.close()}catch(x){}}this.vp=d.port;this.vp.onmessage=x=>this.out(x.data,true);if(this.vp.start)this.vp.start();this.st.sent=this.st.got;this.gotAt=currentFrame}
+      else if(d.t==='undirect'){if(this.vp){try{this.vp.close()}catch(x){}this.vp=null}}
       else if(d.t==='ev'){for(const x of d.l)this.q.push(x);this.q.sort((a,b)=>a[0]-b[0])}
       else if(d.t==='clr'){this.q.length=0}
       else if(d.t==='tp'){if(d.playing){this.playing=true;this.pass.push([d.at,d.pass]);if(this.pass.length>8)this.pass.shift()}else{this.playing=false;this.pass.length=0;this.pos=d.pos||0}if(d.bpm)this.bpm=d.bpm}
@@ -1824,7 +1825,7 @@ class VstIO extends AudioWorkletProcessor{
       else if(d.t==='au'){this.au=d.l||[]}
       else if(d.t==='bye'){if(this.vp){try{this.vp.close()}catch(x){}this.vp=null}}}}
   out(d,direct){const s=d.f+this.lat,M=this.N-1;let bad=0;
-    if(direct){this.st.got++;if(d.ok===false){if(this.okSeen)this.st.fail++}else this.okSeen=true;if(d.bad)this.st.bad++}
+    if(direct){this.st.got++;this.gotAt=currentFrame;if(d.ok===false){if(this.okSeen)this.st.fail++}else this.okSeen=true;if(d.bad)this.st.bad++}
     if(s<this.next&&!d.ack){if(direct)this.st.late++;else this.port.postMessage({t:'late',by:this.next-s})}
     for(let k=0;k<d.L.length;k++){const fr=s+k;if(fr<this.next||fr>=this.next+this.N)continue;const j=fr&M;let a=d.L[k],b=d.R[k];
       if(!(a>-16&&a<16)){a=0;bad=1}if(!(b>-16&&b<16)){b=0;bad=1}this.rL[j]=a;this.rR[j]=b}
@@ -1832,7 +1833,11 @@ class VstIO extends AudioWorkletProcessor{
     if(d.ack)this.port.postMessage({t:'ack',f:d.f})}
   auAt(p,t){if(t<=p[0].t)return p[0].v;const n=p.length;if(t>=p[n-1].t)return p[n-1].v;let lo=0,hi=n-1;while(hi-lo>1){const m=(lo+hi)>>1;if(p[m].t<=t)lo=m;else hi=m}const a=p[lo],b=p[hi];return b.t-a.t<1e-9?b.v:a.v+(b.v-a.v)*(t-a.t)/(b.t-a.t)}
   sendDirect(m){const st=this.st;
-    if(st.sent-st.got>Math.ceil(this.lat/this.B)+1){st.skip++;return false} // the helper is behind: skip, the notes wait for the next block
+    if(st.sent-st.got>Math.ceil(this.lat/this.B)+1){st.skip++;
+      // nothing has come back for a second: the connection is dead, not slow. Start counting again and tell the page
+      // (it gets a new connection, or goes back to the old path) instead of skipping every block for good
+      if(currentFrame-(this.gotAt||0)>sampleRate){st.sent=st.got;st.stuck=(st.stuck||0)+1;this.gotAt=currentFrame;this.port.postMessage({t:'stuck'})}
+      return false} // the helper is behind: skip, the notes wait for the next block
     const f0=m.f,f1=f0+m.n,ev=[];let k=0;while(k<this.q.length&&this.q[k][0]<f1){const x=this.q[k++];ev.push([Math.max(0,Math.round(x[0]-f0)),x[1],x[2],x[3]])}
     if(k)this.q.splice(0,k);ev.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
     let song=this.pos;if(this.playing){let ps=null;const t=f0/sampleRate;for(const x of this.pass)if(x[0]<=t+1e-6)ps=x[1];if(ps===null&&this.pass.length)ps=this.pass[0][1];song=ps===null?this.pos:t-ps}
@@ -1840,7 +1845,8 @@ class VstIO extends AudioWorkletProcessor{
     m.ev=ev;m.prm=prm;m.song=song;m.bpm=this.bpm;m.playing=this.playing;st.sent++;
     if(m.L)this.vp.postMessage(m,[m.L.buffer,m.R.buffer]);else this.vp.postMessage(m);return true}
   flush(){const m={t:'in',f:this.f0,n:this.B};
-    if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)&&this.hasIn){this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}}
+    if(this.vp){if(this.hasIn){m.L=this.bL;m.R=this.bR}if(this.sendDirect(m)){if(this.hasIn){this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}}
+      else if(this.hasIn){const M=this.N-1,s0=this.f0+this.lat;for(let k=0;k<this.B;k++){const j=(s0+k)&M;this.rL[j]=this.bL[k];this.rR[j]=this.bR[k]}}} // a skipped effect block plays dry, not silent
     else if(this.hasIn){m.L=this.bL;m.R=this.bR;this.port.postMessage(m,[this.bL.buffer,this.bR.buffer]);this.bL=new Float32Array(this.B);this.bR=new Float32Array(this.B)}else this.port.postMessage(m)}
   process(ins,outs){const o=outs[0],i=ins[0],n=o[0].length,f=currentFrame;
     // blocks sit on a fixed grid of the context's frames (k*B .. (k+1)*B), whatever frame processing started at and even if
@@ -6622,7 +6628,7 @@ $('#recBtn').onclick = () => toggleRec();
 /* ============ audio settings: output device, microphone, input monitoring, recording latency, buffer ============ */
 const AS = (() => {
   const g = (k, d) => { try { const v = localStorage.getItem('gdaw:' + k); return v == null ? d : v; } catch (e) { return d; } };
-  return { out: g('out', ''), inp: g('in', ''), adj: Number(g('latAdj', '0')) || 0, mon: g('monitor', '0') === '1', lh: g('lh', 'interactive') };
+  return { out: g('out', ''), inp: g('in', ''), adj: Number(g('latAdj', '0')) || 0, mon: g('monitor', '0') === '1', lh: g('lh', (navigator.hardwareConcurrency || 8) <= 4 ? 'playback' : 'interactive') }; // slow PCs (school PCs): more headroom by default
 })();
 function asSave(k, v) { try { localStorage.setItem('gdaw:' + k, String(v)); } catch (e) {} }
 const canPickOutput = () => typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype;
@@ -8411,11 +8417,20 @@ function rtMake(ctx, key, id, hasIn, params, auto) {
     else if (d.t === 'late') s.late++;
     else if (d.t === 'bad') s.bad++;
     else if (d.t === 'st') { s.sent = d.sent; s.got = d.got; s.late = d.late; s.skip = d.skip; s.bad = d.bad; s.fail = d.fail; }
+    else if (d.t === 'stuck') rtStuck(s);
     if (s.wake) s.wake();
   };
   RT.streams.set(key, s);
   if (!offline) { rtStart(s); if (rtDirectOk()) window.desktop.vstPort({ id, k: key + '#' + s.gen }); }
   return s;
+}
+// the direct connection stopped answering: first get a fresh one, and if that does not answer either, go back to the
+// old path (blocks through this page) for this plug-in
+function rtStuck(s) {
+  s.stuck = (s.stuck || 0) + 1; console.warn('VST stream stuck', s.key, s.stuck);
+  if (s.offline || !RT.streams.has(s.key)) return;
+  if (s.stuck <= 2 && rtDirectOk()) { s.gen = ++RT.gen; window.desktop.vstPort({ id: s.id, k: s.key + '#' + s.gen }); return; }
+  if (s.direct) { s.direct = false; s.node.port.postMessage({ t: 'undirect' }); rtStart(s); }
 }
 function rtDrop(s) { try { if (s.direct) s.node.port.postMessage({ t: 'bye' }); s.node.port.onmessage = null; s.node.disconnect(); } catch (e) {} if (RT.streams.get(s.key) === s) RT.streams.delete(s.key); }
 function rtSend(s, d) {
