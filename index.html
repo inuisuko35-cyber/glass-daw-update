@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612070526">
+<meta name="gd-build" content="202612070625">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8144,7 +8144,10 @@ function vstNotes(tr, c) {
   }
   return out;
 }
-function vstKey(tr, c) { const p = tr.inst.p; return hashStr([p.cid, p.state || '', p.tail, JSON.stringify(vstNotes(tr, c)), c.len.toFixed(4), P.bpm].join('|')) + ':' + tr.id; }
+// a plug-in's saved state can be huge (Vital: ~550k chars) and this runs on every scheduling pass: hash it once per state string
+const VST_SH = new WeakMap();
+function vstStateHash(p) { const s = p.state || '', o = VST_SH.get(p); if (o && o.s === s) return o.h; const h = hashStr(s).toString(36) + '.' + s.length; VST_SH.set(p, { s, h }); return h; }
+function vstKey(tr, c) { const p = tr.inst.p; return hashStr([p.cid, vstStateHash(p), p.tail, JSON.stringify(vstNotes(tr, c)), c.len.toFixed(4), P.bpm].join('|')) + ':' + tr.id; }
 async function vstRender(tr, c, key) {
   if (!(await vstEnsureOpen(tr))) return null;
   const notes = vstNotes(tr, c), secs = c.len + (tr.inst.p.tail ?? 2);

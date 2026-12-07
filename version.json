@@ -1,8 +1,8 @@
 {
- "build": 202612070526,
- "sha256": "0d4b4ec99fd36fc12d9d243de8872c0a668d092cc18b736c70e9a4c88f5de4c7",
+ "build": 202612070625,
+ "sha256": "5bdb500d32f66449b6a1c416f8cc831597cec7e9ce57309f361b41811099476b",
  "shell": 2,
- "note": "VSTを新しいエンジンで鳴らすスイッチ（試験中、オーディオ設定）。普段はオフで今まで通り",
+ "note": "VSTを使った曲の再生中の重さを修正（Vitalなどの大きい設定を毎回計算し直していた）",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
