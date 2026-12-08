@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612071403">
+<meta name="gd-build" content="202612080112">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -4917,6 +4917,7 @@ const RCUT_O = [['off', 'オフ（そのまま）'], ['0.006', 'スパッと切�
 const RCLEN_O = [['1', '音符の長さどおり'], ['0.75', '音符の3/4'], ['0.5', '音符の半分'], ['0.25', '音符の1/4']];
 function playNote(ctx, out, tr, pitch, vel, t0, dur, list) {
   const I = tr.inst; if (!I) return;
+  if (t0 < 0 && t0 > -1e-6) t0 = 0; // a note right at the render's start can come out as -1.8e-15 (rounding): AudioParams refuse negative times
   if (tr.rcut && tr.rcut !== 'off' && dur < 15) { // (live playing passes a long dur; its cut happens at key-up)
     const tc = Number(tr.rcut), d = Math.max(0.01, dur * Number(tr.rclen || 1)), t1 = t0 + d, g = gn(ctx, 1);
     g.gain.setValueAtTime(1, t1); g.gain.setTargetAtTime(0, t1, tc / 3); g.gain.setValueAtTime(0, t1 + tc * 3 + 0.005); g.connect(out); out = g;
@@ -6548,14 +6549,14 @@ function setBandSolo(k) {
 
 /* ============ recording (R, like BandLab): mic -> audio track, played notes -> MIDI track ============ */
 const REC = { on: false, kind: null, tr: null, from: 0, chunks: [], notes: [], open: new Map(), stream: null, node: null, src: null, lat: 0, first: null, sr: 48000 };
-let recWorkletReady = null;
-function ensureRecWorklet() {
-  if (!recWorkletReady) {
+const recWorkletReady = new WeakMap();
+function ensureRecWorklet(ctx) {
+  if (!recWorkletReady.has(ctx)) {
     const code = `class GRec extends AudioWorkletProcessor { process(inp) { const i = inp[0]; if (i && i.length) this.port.postMessage({ t: currentTime, d: i.map(ch => ch.slice(0)) }); return true; } } registerProcessor('grec', GRec);`;
-    const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
-    recWorkletReady = ac.audioWorklet.addModule(url);
+    const url = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(code); // (like the other worklets: a blob: URL fails on a file:// page)
+    recWorkletReady.set(ctx, ctx.audioWorklet.addModule(url));
   }
-  return recWorkletReady;
+  return recWorkletReady.get(ctx);
 }
 function toggleRec() { REC.on ? stopRec() : startRec(); }
 async function startRec() {
@@ -6571,17 +6572,25 @@ async function startRec() {
       if (AS.inp) { try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }); toast('選んでいたマイクが見つからないので、いつもの入力で録音します', 3000); } catch (e2) {} }
       if (!stream) { toast('マイクが使えません。ブラウザ（またはWindowsの設定）でマイクを許可してください', 4500); return; }
     }
-    try { await ensureRecWorklet(); } catch (e) { stream.getTracks().forEach(t => t.stop()); toast('録音の準備に失敗しました', 3000); return; }
-    const src = ac.createMediaStreamSource(stream), node = new AudioWorkletNode(ac, 'grec'), sink = gn(ac, 0);
-    src.connect(node); node.connect(sink); sink.connect(ac.destination);
-    node.port.onmessage = e => { if (!REC.on) return; if (REC.first == null) REC.first = e.data.t; REC.chunks.push(e.data.d); };
+    // the new engine (natlive2) plays the song in the helper: the mic is taken by a small Web Audio context of its own,
+    // whose clock is mapped onto the engine's (both run in real time from the moment they are read together)
+    const nat = typeof LiveCtx === 'function' && ac instanceof LiveCtx;
+    let rc = ac;
+    if (nat) { try { rc = REC.cap && REC.cap.state !== 'closed' ? REC.cap : (REC.cap = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' })); if (rc.state !== 'running') await rc.resume(); } catch (e) { stream.getTracks().forEach(t => t.stop()); toast('録音の準備に失敗しました', 3000); return; } }
+    try { await ensureRecWorklet(rc); } catch (e) { stream.getTracks().forEach(t => t.stop()); toast('録音の準備に失敗しました', 3000); return; }
+    const src = rc.createMediaStreamSource(stream), node = new AudioWorkletNode(rc, 'grec'), sink = gn(rc, 0);
+    src.connect(node); node.connect(sink); sink.connect(rc.destination);
+    // capture clock -> song context clock (the engine context's time runs LIVE_AHEAD ahead of what it has rendered)
+    const c0 = rc.currentTime, l0 = ac.currentTime - (nat ? LIVE_AHEAD : 0);
+    node.port.onmessage = e => { if (!REC.on) return; if (REC.first == null) REC.first = nat ? e.data.t - c0 + l0 : e.data.t; REC.chunks.push(e.data.d); };
     const st = stream.getAudioTracks()[0].getSettings ? stream.getAudioTracks()[0].getSettings() : {};
     // what you hear comes out late (output latency) and what you sing arrives late (input latency): pull the take back by both
     REC.lat = (ac.outputLatency || 0) + (ac.baseLatency || 0) + (typeof st.latency === 'number' ? st.latency : 0.01) + AS.adj / 1000;
     // monitoring: hear yourself through the track's effects while recording
     let mon = null; const lt = LG && LG.tracks.get(tr.id);
-    if (AS.mon && lt) { mon = gn(ac, 1); src.connect(mon); mon.connect(lt.inp); }
-    Object.assign(REC, { stream, node, src, sink, mon, sr: ac.sampleRate });
+    if (AS.mon && lt && !nat) { mon = gn(ac, 1); src.connect(mon); mon.connect(lt.inp); }
+    else if (AS.mon && nat) { mon = gn(rc, 1); src.connect(mon); mon.connect(rc.destination); toast('新しいエンジンでは、録音中のモニターはエフェクトなしで聞こえます', 3500); }
+    Object.assign(REC, { stream, node, src, sink, mon, sr: rc.sampleRate });
   }
   REC.on = true; syncRecUi();
   const wasLoop = P.loop.on; REC.wasLoop = wasLoop; P.loop.on = false; // record straight through (the take is one long clip)
@@ -8339,6 +8348,8 @@ const rtAvail = () => vstOk() && !!window.desktop.vstAudio;
 const rtOn = tr => vstHasPlug(tr) && tr.inst.p.rt !== false && rtAvail();
 const vstFxOn = f => f && f.type === 'vst' && f.on && !!(f.p && f.p.cid);
 const isLiveCtx = ctx => typeof ac !== 'undefined' && ctx === ac;
+// an export graph recorded for the engine (natwa.js): a RecCtx that is not the live one
+const natWaCtx = ctx => typeof RecCtx === 'function' && ctx instanceof RecCtx && !(typeof LiveCtx === 'function' && ctx instanceof LiveCtx);
 
 if (rtAvail()) window.desktop.onVstAudio(o => {
   const h = String(o.k).lastIndexOf('#'), s = RT.streams.get(String(o.k).slice(0, h)); if (!s || s.gen !== Number(String(o.k).slice(h + 1))) return; // a reply for a replaced node
@@ -8427,7 +8438,7 @@ function rtMake(ctx, key, id, hasIn, params, auto) {
   const offline = !isLiveCtx(ctx), B = offline ? RT_OB : RT_B, lat = offline ? RT_OB : RT_LAT;
   if (old && old.ctx === ctx && old.lat === lat) { old.params = params; old.auto = auto; return old; }
   if (old) rtDrop(old);
-  const node = new AudioWorkletNode(ctx, 'gd-vst', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', processorOptions: { block: B, lat, hasIn, vid: String(id).replace(/[^\w-]/g, '').slice(0, 40) } }); // vid: the helper's name for the instance (live mode v2 runs it in the engine)
+  const node = new AudioWorkletNode(ctx, 'gd-vst', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', processorOptions: { block: B, lat, hasIn, vid: String(id).replace(/[^\w-]/g, '').slice(0, 40), off: natWaCtx(ctx) } }); // vid: the helper's name for the instance (live mode v2 runs it in the engine)
   const s = { key, id, ctx, node, B, lat, hasIn, offline, params, auto, ev: [], sent: 0, got: 0, acks: 0, from: 0, wake: null, late: 0, skip: 0, bad: 0, fail: 0, gen: ++RT.gen };
   node.port.onmessage = e => {
     const d = e.data;
@@ -8441,7 +8452,9 @@ function rtMake(ctx, key, id, hasIn, params, auto) {
   };
   RT.streams.set(key, s);
   // live mode v2 (natlive2.js): the node runs in the engine and calls the plug-in itself; notes go as port messages
-  if (!offline && typeof LiveCtx === 'function' && ctx instanceof LiveCtx) { rtStart(s); s.direct = true; rtTpSend(s, true); rtAuSend(s, true); }
+  // an export rendered by the engine (natwa.js): the plug-in is called in place; notes go as port messages too
+  if (natWaCtx(ctx)) { s.direct = true; s.pend = []; rtAuSend(s, true); }
+  else if (!offline && typeof LiveCtx === 'function' && ctx instanceof LiveCtx) { rtStart(s); s.direct = true; rtTpSend(s, true); rtAuSend(s, true); }
   else if (!offline) { rtStart(s); if (rtDirectOk()) window.desktop.vstPort({ id, k: key + '#' + s.gen }); }
   return s;
 }
@@ -8548,6 +8561,13 @@ function rtLatency(ctx) { // frames the whole mix is late by
   const L = isLiveCtx(ctx) ? RT_LAT : RT_OB;
   let m = 0; for (const tr of P.tracks) if (tr.type !== 'bus') m = Math.max(m, rtTrackLat(tr, ctx) + (groupOf(tr) ? rtTrackLat(groupOf(tr), ctx) : 0));
   return m + (rtAvail() ? P.master.fx.filter(vstFxOn).length * L : 0);
+}
+// the latency of the graph an export will build: frozen tracks play their frozen copy (its plug-ins are baked in, so they
+// add no latency). This used to count them anyway, so every frozen track with a VST effect came out one block (23 ms)
+// early against the rest of the mix
+function rtLatencyFor(probe, toMaster) {
+  const v = (typeof FRZ_BYPASS !== 'undefined' && FRZ_BYPASS) || typeof frzView !== 'function' ? null : frzView(null, frzOnlyOf(toMaster));
+  return typeof frzWithV === 'function' ? frzWithV(v, () => rtLatency(probe)) : rtLatency(probe);
 }
 // the graph is rebuilt when a track switches between real time and pre-rendered
 { const _gs = graphSig; graphSig = function () { return _gs() + RT_LAT + JSON.stringify(P.tracks.map(t => rtOn(t) ? t.inst.p.cid : 0)); }; }
@@ -8661,11 +8681,12 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   await vstReady();
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   await ensureLibs(); await ensureDerivedAll();
-  const probe = { sampleRate: sr }, latF = rtLatency(probe);
+  const probe = { sampleRate: sr }, latF = rtLatencyFor(probe, toMaster);
   const len = Math.max(1, Math.ceil((to - from + tail) * sr)), total = len + latF;
   const oc = new OfflineAudioContext(2, total, sr);
   await loadWorklet(oc);
   const G = buildGraph(oc, { mix, toMaster, masterFx });
+  if (G.vstLat !== latF) console.warn('export latency mismatch', G.vstLat, latF);
   scheduleAll(oc, G, from, to, 0, null);
   for (const s of G.starters) s.start(0, from);
   const streams = [...RT.streams.values()].filter(s => s.ctx === oc);
@@ -8682,6 +8703,11 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   let F = B;
   const next = () => { if (F >= total) return; const at = F / sr; F += B; offAt(oc, at, async () => {
     const need = Math.round(at * sr) / B;
+    // a plug-in whose output reaches nothing that is rendered (e.g. another track's, in a solo render or a freeze) is never
+    // run by the context, so it never sends a block. Every node that is run has sent its first block before this first
+    // stop: one that has not (after its message had time to arrive) is left out instead of being waited for forever
+    if (need === 1) { for (let g = 0; g < 500 && live.some(s => s.sent < 1); g++) await new Promise(r => setTimeout(r, 2));
+      for (let k = live.length - 1; k >= 0; k--) if (live[k].sent < 1) { live[k].idle = true; live.splice(k, 1); } }
     // wait for every plug-in's block to be handed over (it comes through this page's busy main thread). This used to give
     // up after 1 s, and a block that was not sent became a gap in the export: now it waits as long as it takes
     for (let g = 0; g < 15000 && live.some(s => s.sent < need); g++) await new Promise(r => setTimeout(r, 2));
@@ -10559,7 +10585,7 @@ function frzStandIn(tr, f) {
 // render's own graph (recognised by its toMaster set), so an export or meter running meanwhile still hears the whole song
 let FRZ_BYPASS = false; // an export: every track is rendered fresh, never from a frozen copy
 function frzView(ctx, only) {
-  if (FRZ_BYPASS && !only && ctx && typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) return null;
+  if (FRZ_BYPASS && !only && ctx && ((typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) || natWaCtx(ctx))) return null;
   let any = !!only; if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
   if (!any) return null;
   const out = [];
@@ -10941,6 +10967,7 @@ async function afStep() {
       if (afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return; // keep memory in check on an 8 GB PC
       if (T.playing || performance.now() - AF.lastEdit < AF_IDLE) return;
       await freezeTrack(t, { quiet: true });
+      if (!FRZ.has(t.id)) { AF.skip.add(t.id + sig); continue; } // it could not be frozen: don't try again every 1.5 s until it is edited
       if (t.frz && !t.frzA) t.frzA = true;
       afBar(); return; // one per step: the screen stays responsive
     }
@@ -11883,8 +11910,8 @@ const WK_PARAMS = {
   'gd-crusher': { bits: 8, down: 1 }, 'gd-gate': { th: -40, at: 1, ho: 50, re: 120, range: -80 },
   'gd-grain': { size: 80, dens: 20, pos: 300, posr: 0.3, pitch: 0, pitr: 0, rev: 0, pan: 0.5, frz: 0 },
   'gd-scenv': { sens: 4, dep: 0.7, at: 2, hold: 0, re: 150 }, 'gd-rvb-w': {} };
-WK_PARAMS['gd-ott-w'] = WK_PARAMS['gd-ott']; WK_PARAMS['gd-reso-w'] = WK_PARAMS['gd-reso'];
-const WK_NATIVE = new Set(Object.keys(WK_PARAMS)); // processors the engine has (gd-vst and grec are not among them yet)
+WK_PARAMS['gd-ott-w'] = WK_PARAMS['gd-ott']; WK_PARAMS['gd-reso-w'] = WK_PARAMS['gd-reso']; WK_PARAMS['gd-vst'] = {}; // plug-ins: rust wvst.rs
+const WK_NATIVE = new Set(Object.keys(WK_PARAMS)); // processors the engine has (grec is not among them yet)
 class RecWorklet extends RecNode {
   constructor(ctx, name, o = {}) {
     const op = { ...(o.processorOptions || {}) }; delete op.wasm;
@@ -12030,7 +12057,19 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
   createMediaStreamDestination() { return { stream: null, connect() {}, disconnect() {} }; }
   decodeAudioData(ab, ok, bad) { const p = (nl2Dec || (nl2Dec = new OfflineAudioContext(2, 1, this.sampleRate))).decodeAudioData(ab).then(b => { this.preload(b); return b; }); if (ok || bad) p.then(ok, bad); return p; }
   close() { return this._send('live', [0]); }
-  setSinkId() { return Promise.resolve(); } // the engine plays on the default output device
+  // the output picked in the audio settings: the engine opens the Windows device with the same name (Chrome's label,
+  // without the "(vid:pid)" Chrome adds to USB devices); '' = Windows' default
+  async setSinkId(id) {
+    let name = '';
+    if (id && id !== 'default') {
+      try { const d = (await navigator.mediaDevices.enumerateDevices()).find(x => x.kind === 'audiooutput' && x.deviceId === id); name = d ? d.label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '') : ''; } catch (e) {}
+      if (!name) throw new Error('output not found');
+    }
+    const o = await this._send('out', [name]); if (!o || !o.ok) throw new Error((o && o.error) || 'no output');
+    if (name && o.o && o.o.dev !== name) { await this._send('out', ['']); throw new Error('output not found'); }
+    if (o.o && o.o.lat) this.outputLatency = o.o.lat;
+    if (o.o && o.o.sr && Math.abs(o.o.sr - this.sampleRate) > 0.5 && NL2.ctx === this) nl2Restart(o.o.sr); // another rate: a new graph at its rate
+  }
 }
 let nl2Dec = null;
 function nl2Preload(b) { if (NL2.ctx && b) NL2.ctx.preload(b); }
@@ -12047,17 +12086,26 @@ function nl2Ctx() {
   (async () => {
     const o = await send('out'); if (!o || !o.ok) { NL2.err = (o && o.error) || 'no output'; return; }
     const sr = o.o && o.o.sr; NL2.sr = sr || 0; if (o.o && o.o.lat) c.outputLatency = o.o.lat;
-    if (sr && Math.abs(sr - c.sampleRate) > 0.5) { // the sound card runs at another rate: start over at its rate
-      try { localStorage.setItem('gdaw:nl2sr', String(sr)); } catch (e) {}
-      c = new LiveCtx(sr, send); NL2.ctx = c; if (o.o.lat) c.outputLatency = o.o.lat; ac = c; LG = null; liveSig = ''; loadWorklet(c).then(() => syncGraph());
-    }
-    const lv = await send('live', [c.sampleRate]); if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; return; }
-    c._go();
-    try { for (const f of FRZ.values()) if (f && f.buf) c.preload(f.buf); } catch (e) {}
-    const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
-    poll();
+    if (sr && Math.abs(sr - c.sampleRate) > 0.5) { nl2Restart(sr, o.o.lat); return; } // the sound card runs at another rate: start over at its rate
+    await nl2Go(c, send);
   })();
   return c;
+}
+// the engine's live graph for context c: freezes preloaded, then the clock and reports polled while c is the one in use
+async function nl2Go(c, send) {
+  const lv = await send('live', [c.sampleRate]); if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; return; }
+  c._go();
+  try { for (const f of FRZ.values()) if (f && f.buf) c.preload(f.buf); } catch (e) {}
+  const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
+  poll();
+}
+// a new, empty live context at the sound card's rate (first start, or an output that runs at another rate): the song's
+// graph is built again on it
+function nl2Restart(sr, lat) {
+  const old = NL2.ctx, send = old._send; if (typeof T !== 'undefined' && T.playing) pause();
+  try { localStorage.setItem('gdaw:nl2sr', String(sr)); } catch (e) {}
+  const c = new LiveCtx(sr, send); NL2.ctx = c; NL2.sr = sr; c.outputLatency = lat || old.outputLatency; ac = c; LG = null; liveSig = '';
+  loadWorklet(c).then(() => syncGraph()); nl2Go(c, send);
 }
 // NL2.mute(true): the engine keeps playing but sends silence (measuring on the user's PC without sound);
 // NL2.stat(): what to look at when it does not sound right
@@ -12072,6 +12120,105 @@ const NL2 = { ctx: null, err: '', sr: 0, eng: null,
     if (typeof vstHasPlug === 'function' && vstHasPlug(tr)) { o.rt = rtOn(tr); const ks = tr.clips.filter(c => c.notes && !c.mute).map(c => vstKey(tr, c)); o.vstReady = ks.filter(k => VST.bufs.get(k) && VST.bufs.get(k) !== 'empty').length; o.vstClips = ks.length; o.vstPending = ks.filter(k => VST.pending.has(k)).length; o.vstErr = VST.errs.get(tr.id) || ''; }
     const c = NL2.ctx; if (c) { o.preloadPending = c._pre.size; } return o; },
   stat() { const c = NL2.ctx; return { err: NL2.err, sr: NL2.sr, flush: c && c.fl, queued: c && c._q.length, nodesJs: c && c._nodes.size, eng: NL2.eng && NL2.eng.st, dry: NL2.eng && NL2.eng.dry, lag_ms: NL2.eng && NL2.eng.lag_ms, devbuf_ms: NL2.eng && NL2.eng.devbuf_ms, unsupportedJs: c && c.unsupported && [...c.unsupported] }; } };
+
+/* ============ export through the engine (RUST化): the page builds its export graph exactly as it does for Chrome's
+   OfflineAudioContext, but on a RecCtx (natrec.js); the helper renders it with the Rust engine (vsthost eng_wa ->
+   gde_wa_*), VST plug-ins included (called in place, block by block, same block size and latency as the page's).
+   Switch: localStorage gdaw:natwa = 1. Anything it cannot do (a worklet without a native port, a plug-in that does not
+   open, a helper error) and the export is made the old way instead. NATWA.cmp() renders the song both ways and compares. */
+const natWaOn = () => { try { return localStorage.getItem('gdaw:natwa') === '1'; } catch (e) { return false; } };
+const NATWA = { last: null };
+function natWaFiles(rc) { // planar float32 of every buffer and curve the graph uses
+  const files = [], bufs = [], curves = [];
+  for (const [b, id] of rc.bufs) {
+    const n = b.length, ch = b.numberOfChannels, d = new Float32Array(n * ch); for (let c = 0; c < ch; c++) d.set(b.getChannelData(c), c * n);
+    files.push(['b' + id + '.f32', new Uint8Array(d.buffer)]); bufs.push({ id, sr: b.sampleRate, ch, path: 'b' + id + '.f32' });
+  }
+  for (const [c, id] of rc.curves) { const d = Float32Array.from(c); files.push(['c' + id + '.f32', new Uint8Array(d.buffer)]); curves.push({ id, path: 'c' + id + '.f32' }); }
+  return { files, bufs, curves };
+}
+async function natWaRender(o) {
+  const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
+  const t0 = performance.now();
+  if (typeof vstReady === 'function') await vstReady();
+  if (typeof tstUsed === 'function' && tstUsed() && typeof tstLoad === 'function') await tstLoad();
+  await ensureLibs(); await ensureDerivedAll();
+  const vst = typeof rtNeeded === 'function' && rtNeeded();
+  const latF = vst ? rtLatencyFor({ sampleRate: sr }, toMaster) : 0;
+  const len = Math.max(1, Math.ceil((to - from + tail) * sr)), total = len + latF;
+  const rc = new RecCtx(sr, total);
+  await loadWorklet(rc);
+  const G = buildGraph(rc, { mix, toMaster, masterFx });
+  // the same scheduling as renderOffline: a second ahead at each half second (recorded as ['sus', t] batches)
+  let done = Math.min(to, from + 1), ticks = 0;
+  const bpmAll = t => { for (const s of RT.streams.values()) if (s.ctx === rc) s.node.port.postMessage({ t: 'bpm', v: 60 / bsAt(Math.max(0, from + t)) }); };
+  scheduleAll(rc, G, from, done, 0, null);
+  const tick = t => offAt(rc, t, () => { ticks++; bpmAll(t); const upto = Math.min(to, from + t + 1); if (upto > done + 1e-6) { scheduleAll(rc, G, done, upto, done - from, null); done = upto; } if (done < to - 1e-6) tick(t + 0.5); });
+  if (done < to - 1e-6) tick(0.5);
+  for (const s of G.starters) s.start(0, from);
+  const streams = [...RT.streams.values()].filter(s => s.ctx === rc);
+  for (const s of streams) { s.from = from; s.node.port.postMessage({ t: 'tp', playing: true, at: 0, pass: -from, bpm: 60 / bsAt(Math.max(0, from)) }); }
+  // the callbacks run as microtasks while recording: wait until the whole song is scheduled
+  for (let k = 0; done < to - 1e-6 && k < 100000; k++) await new Promise(r => setTimeout(r, 0));
+  rc.startRendering(); const ops = rc.ops.slice(); // late ops (a voice's tidy-up timer) are not part of the render
+  const cleanup = () => { for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); } };
+  try {
+    if (rc.unsupported && rc.unsupported.size) throw new Error('未対応の部品: ' + [...rc.unsupported].join(', '));
+    libStatus('新しいエンジン：VSTの準備中…');
+    for (const s of streams) if (!(await rtStart(s))) throw new Error('VSTを開けませんでした（' + (VST.errs.get(s.id) || s.params().name || '') + '）');
+    const { files, bufs, curves } = natWaFiles(rc);
+    const job = { sr, len: total, ops, bufs, curves };
+    libStatus('新しいエンジン：書き出しの準備中…');
+    let r = await vstCall({ op: 'eng', cmd: 'wa', plan: JSON.stringify(job), files, args: [total] }); if (!r.ok) throw new Error(r.error);
+    let st;
+    for (;;) {
+      await new Promise(res => setTimeout(res, 150));
+      r = await vstCall({ op: 'eng', cmd: 'status' }); if (!r.ok) throw new Error(r.error); st = r.o;
+      if (st.state !== 1) break;
+      libStatus(`新しいエンジンで書き出し中… ${Math.round(st.prog * 100)}%`);
+    }
+    if (st.state !== 2) throw new Error(st.err || 'failed');
+    if (st.fails) throw new Error('VSTが ' + st.fails + ' ブロック処理できませんでした');
+    r = await vstCall({ op: 'eng', cmd: 'result' }); if (!r.ok) throw new Error(r.error);
+    const full = natWavBuf(r.wav);
+    if (!latF && full.length === len) { NATWA.last = { ms: performance.now() - t0, ops: ops.length, bufs: bufs.length, streams: streams.length }; return full; }
+    const out = new AudioBuffer({ length: len, numberOfChannels: 2, sampleRate: sr });
+    for (let c = 0; c < 2; c++) out.copyToChannel(full.getChannelData(c).subarray(latF, latF + len), c);
+    NATWA.last = { ms: performance.now() - t0, ops: ops.length, bufs: bufs.length, streams: streams.length, latF };
+    return out;
+  } finally { libStatus(''); cleanup(); }
+}
+// exports (the export window is open) go through the engine when switched on; the old way if anything goes wrong
+{ const _ro = renderOffline; NATWA.ro = _ro; renderOffline = function (o) {
+  const ex = document.getElementById('exportModal'), isExport = !!(ex && !ex.hidden) && !frzOnlyOf(o.toMaster);
+  if (!isExport || !natWaOn() || !(typeof rtAvail === 'function' && rtAvail())) return _ro(o);
+  return offLocked(async () => {
+    const wasRunning = ac && ac.state === 'running';
+    FRZ_BYPASS = true; if (wasRunning) { try { await ac.suspend(); } catch (e) {} }
+    try { const b = await natWaRender(o); console.log('engine export', NATWA.last); return b; }
+    catch (e) { console.warn('engine export', e); toast('新しいエンジンでは書き出せなかったので、今までの方法で書き出します（' + e.message + '）', 7000); }
+    finally { FRZ_BYPASS = false; if (wasRunning) { try { await ac.resume(); } catch (e) {} } }
+    return null;
+  }).then(b => b || _ro(o));
+}; }
+// NATWA.cmp(): the whole song exported both ways (no file is written); per-second difference and the worst sample
+NATWA.cmp = async function ({ from = 0, to = null, sr = null, tail = 3, keep = false } = {}) {
+  ensureAC(); sr = sr || ac.sampleRate; to = to ?? Math.max(1, ...P.tracks.flatMap(t => t.clips.map(c => c.start + c.len)));
+  const wasRunning = ac && ac.state === 'running'; FRZ_BYPASS = true; if (wasRunning) { try { await ac.suspend(); } catch (e) {} }
+  try {
+    const o = { from, to, tail, mix: true, toMaster: null, masterFx: true, sr };
+    // the synths' analog drift uses Math.random: both renders get the same sequence, or they could never match
+    const seeded = async fn => { const R = Math.random; let x = 0x9e3779b9; Math.random = () => { x |= 0; x = x + 0x6D2B79F5 | 0; let z = Math.imul(x ^ x >>> 15, 1 | x); z = z + Math.imul(z ^ z >>> 7, 61 | z) ^ z; return ((z ^ z >>> 14) >>> 0) / 4294967296; }; try { return await fn(); } finally { Math.random = R; } };
+    let t = performance.now(); const a = await seeded(() => NATWA.ro(o)); /* ro is already the locked chain */ const ta = performance.now() - t;
+    t = performance.now(); const b = await offLocked(() => seeded(() => natWaRender(o))); const tb = performance.now() - t;
+    const res = { chrome_ms: Math.round(ta), engine_ms: Math.round(tb), len: [a.length, b.length], max: 0, at: -1, perSec: [] };
+    const n = Math.min(a.length, b.length), S = Math.round(sr);
+    for (let c = 0; c < 2; c++) { const x = a.getChannelData(c), y = b.getChannelData(c); for (let i = 0; i < n; i++) { const d = Math.abs(x[i] - y[i]); if (d > res.max) { res.max = d; res.at = i / sr; } } }
+    for (let s0 = 0; s0 < n; s0 += S) { let e = 0, p = 0; for (let c = 0; c < 2; c++) { const x = a.getChannelData(c), y = b.getChannelData(c); for (let i = s0; i < Math.min(n, s0 + S); i++) { const d = x[i] - y[i]; e += d * d; p += x[i] * x[i]; } } res.perSec.push(p > 0 ? +(10 * Math.log10(e / p + 1e-30)).toFixed(1) : (e > 0 ? 0 : -999)); }
+    res.maxDb = +(20 * Math.log10(res.max + 1e-30)).toFixed(1); res.last = NATWA.last; NATWA.pair = keep ? [a, b] : null;
+    return res;
+  } finally { FRZ_BYPASS = false; if (wasRunning) { try { await ac.resume(); } catch (e) {} } }
+};
 
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
