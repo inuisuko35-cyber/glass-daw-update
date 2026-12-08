@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081040">
+<meta name="gd-build" content="202612081110">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8292,8 +8292,11 @@ function scheduleVst(ctx, G, from, to, when, out) {
 function vstLiveNote(ctx, out, tr, pitch, vel, t0, dur, list) {
   if (!vstHasPlug(tr) || !vstOk()) return;
   const len = Math.min(dur, 3);
+  const asked = performance.now();
   (async () => {
     if (!(await vstEnsureOpen(tr))) return;
+    // the plug-in was still opening: a note that comes this late is dropped (they used to all sound at once, loud)
+    if (performance.now() - asked > 400) return;
     const r = await vstCall({ op: 'render', id: tr.id + '', sr: DEC_SR, bpm: P.bpm, notes: [[0, len, pitch, vel]], secs: len + Math.min(2, tr.inst.p.tail ?? 2) }); if (!r.ok) return;
     decodeCtx = decodeCtx || new OfflineAudioContext(2, DEC_SR, DEC_SR);
     const b = await decodeCtx.decodeAudioData(r.wav.buffer.slice(r.wav.byteOffset, r.wav.byteOffset + r.wav.byteLength));
@@ -8425,8 +8428,14 @@ async function vstRelocate(p) {
 // a plug-in instance in the helper, opened with the given settings (reopened when they change, e.g. after undo)
 async function vstEnsure(id, p) {
   VST_USED.set(id, Date.now());
+  // one open at a time per instance: calls that come while it opens wait for it (keyboard notes used to open it again each)
+  while (VST_OPENING.has(id)) await VST_OPENING.get(id).catch(() => {});
   const o = VST.open.get(id);
   if (o && o.cid === p.cid && o.state === (p.state || '')) return true;
+  const job = vstOpenNow(id, p, o); VST_OPENING.set(id, job);
+  try { return await job; } finally { if (VST_OPENING.get(id) === job) VST_OPENING.delete(id); }
+}
+async function vstOpenNow(id, p, o) {
   if (o) await vstCall({ op: 'close', id });
   RT.ready.delete(id); VST_BASE.delete(id);
   let r = await vstCall({ op: 'open', id, path: p.path, cid: p.cid, state: p.state || '' });
@@ -8437,7 +8446,7 @@ async function vstEnsure(id, p) {
 // memory: plug-ins of frozen tracks are closed after a while unused (Vital ~135 MB, Virtual Pianist ~560 MB each;
 // on ui's PC every VST track was frozen and all 14 instances stayed open, ~1.3 GB). Every use goes through vstEnsure,
 // which opens the instance again with the track's saved settings, so nothing sounds different.
-const VST_USED = new Map(), VST_IDLE_MS = 90000;
+const VST_USED = new Map(), VST_OPENING = new Map(), VST_IDLE_MS = 90000;
 function vstOwner(id) { for (const t of P.tracks) { if (t.id === id) return t; for (const f of t.fx || []) if ('f-' + f.id === id) return t; } return null; }
 function vstIdleClose() {
   if (!vstOk() || VST.running || VST.pending.size) return;
@@ -8446,12 +8455,19 @@ function vstIdleClose() {
   const busy = new Set(); for (const s of RT.streams.values()) busy.add(s.id);
   const now = Date.now(), missing = vstMissing();
   for (const id of [...VST.open.keys()]) {
-    if (busy.has(id) || VST.editing.has(id) || now - (VST_USED.get(id) || 0) < VST_IDLE_MS) continue;
+    if (busy.has(id) || VST.editing.has(id) || VST_OPENING.has(id) || now - (VST_USED.get(id) || 0) < VST_IDLE_MS) continue;
+    if (typeof UI !== 'undefined' && vstOwner(id) && vstOwner(id).id === UI.selTrack) continue;
     const t = vstOwner(id); if (!t || typeof frzState !== 'function' || frzState(t) !== 'ok' || missing.some(m => m.tr === t)) continue;
     VST.open.delete(id); RT.ready.delete(id); VST_BASE.delete(id); vstCall({ op: 'close', id });
   }
 }
 setInterval(() => { try { vstIdleClose(); } catch (e) { console.error(e); } }, 30000);
+// the selected track's plug-in is opened ahead, so playing the keyboard on a frozen track sounds right away
+setInterval(() => {
+  if (typeof UI === 'undefined' || !UI.selTrack || !vstOk()) return;
+  const t = P.tracks.find(x => x.id === UI.selTrack);
+  if (t && vstHasPlug(t) && !VST.open.has(t.id) && !VST_OPENING.has(t.id)) vstEnsure(t.id, t.inst.p).catch(() => {});
+}, 1000);
 async function rtStart(s) {
   if (s.starting) return s.starting;
   s.starting = (async () => {
