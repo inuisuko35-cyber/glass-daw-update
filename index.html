@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081340">
+<meta name="gd-build" content="202612081620">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -2489,7 +2489,7 @@ function offAt(oc, t, fn) {
 
 async function renderOffline({ from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr }) {
   const len = Math.max(1, Math.ceil((to - from + tail) * sr));
-  await ensureLibs(); await ensureDerivedAll();
+  await ensureLibs(true); await ensureDerivedAll();
   const oc = new OfflineAudioContext(2, len, sr);
   await loadWorklet(oc);
   const G = buildGraph(oc, { mix, toMaster, masterFx });
@@ -4478,14 +4478,15 @@ async function loadPiano() {
 }
 function onLibReady() { if (UI.tab === 'fx') renderInsp(); }
 // what a project needs before it can play/export
-function libsNeeded() {
+// (all: also tracks that play a freeze; an export renders every track fresh, a frozen one plays its frozen copy)
+function libsNeeded(all) {
   const need = new Set();
-  for (const t of P.tracks) if (t.type === 'midi' && t.inst && t.inst.type === 'rec') need.add(t.inst.p.lib === 'piano' ? 'piano' : 'font:' + (t.inst.p.font || 'msg'));
+  for (const t of P.tracks) if (t.type === 'midi' && t.inst && t.inst.type === 'rec' && (all || !(typeof frzState === 'function' && frzState(t) === 'ok'))) need.add(t.inst.p.lib === 'piano' ? 'piano' : 'font:' + (t.inst.p.font || 'msg'));
   return need;
 }
 // load what the project uses, then decode the compressed (.sf3) samples of the instruments in use so playback is instant
-async function ensureLibs() {
-  const n = libsNeeded(), w = [];
+async function ensureLibs(all) {
+  const n = libsNeeded(all), w = [];
   for (const k of n) w.push(k === 'piano' ? loadPiano() : loadFont(k.slice(5)));
   await Promise.all(w);
   const prep = [];
@@ -4493,6 +4494,21 @@ async function ensureLibs() {
   await Promise.all(prep);
 }
 const recBank = p => p.lib === 'kit' ? 128 : (p.bank || 0);
+// memory: the Salamander piano is ~610 MB of decoded samples. While no track needs it to play (every piano track frozen),
+// it is let go after a minute, and loaded again as soon as something needs it (unfreezing, an export, a preview note)
+let pianoIdle = 0;
+setInterval(() => {
+  try {
+    const need = libsNeeded().has('piano');
+    if (need) { pianoIdle = 0; if (LIB.pianoState === 'none') loadPiano(); return; }
+    if (LIB.pianoState !== 'ready') { pianoIdle = 0; return; }
+    const busy = (typeof OFF_BUSY !== 'undefined' && OFF_BUSY) || (typeof FRZ_JOB !== 'undefined' && FRZ_JOB.size) || (typeof T !== 'undefined' && T.playing) || !(($('#exportModal') || {}).hidden ?? true);
+    if (busy) { pianoIdle = 0; return; }
+    if (!pianoIdle) { pianoIdle = Date.now(); return; }
+    if (Date.now() - pianoIdle < 60000) return;
+    LIB.piano.clear(); LIB.pianoState = 'none'; LIB.pianoPromise = null; pianoIdle = 0;
+  } catch (e) { console.warn('piano release', e); }
+}, 15000);
 
 /* ---------- offline sound pack (.gpack): the same files in one file, for PCs without internet ---------- */
 async function importPack(file) {
@@ -4660,7 +4676,7 @@ function softAttack(ctx, node, t0) {
 }
 // Salamander piano: nearest recorded note (they are a minor third apart), velocity picks one of 4 recorded layers
 function pianoVoice(ctx, out, p, pitch, vel, t0, dur, list) {
-  if (LIB.pianoState !== 'ready') return;
+  if (LIB.pianoState !== 'ready') { if (LIB.pianoState === 'none') loadPiano(); return; }
   const v = vel < 0.35 ? 4 : vel < 0.6 ? 8 : vel < 0.85 ? 12 : 16;
   let near = PIANO_NOTES[0]; for (const n of PIANO_NOTES) if (Math.abs(n - pitch) < Math.abs(near - pitch)) near = n;
   const buf = LIB.piano.get(v + ':' + near); if (!buf) return;
@@ -8255,7 +8271,7 @@ async function vstWork() {
       const { tr, c, k } = m[0]; VST.pending.add(k); libStatus(`VSTの音を作成中…（${tr.inst.p.name}）`);
       let b = null; try { b = await vstRender(tr, c, k); } catch (e) { console.error(e); }
       VST.pending.delete(k);
-      if (b) { VST.bufs.set(k, b); if (typeof nl2Preload === 'function') nl2Preload(b); if (VST.bufs.size > 300) VST.bufs.delete(VST.bufs.keys().next().value); UI.dirty = true; }
+      if (b) { VST.bufs.set(k, b); if (typeof nl2Preload === 'function' && !(typeof frzState === 'function' && frzState(tr) === 'ok')) nl2Preload(b); /* a frozen track plays its freeze: the engine gets this render only when it is used */ if (VST.bufs.size > 300) VST.bufs.delete(VST.bufs.keys().next().value); UI.dirty = true; }
       else { VST.bufs.set(k, null); toast('VSTの音を作れませんでした: ' + (VST.errs.get(tr.id) || ''), 5000); }
     }
   } finally { VST.running = false; libStatus(''); }
@@ -8728,7 +8744,7 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   if (!rtNeeded()) return _ro(o);
   await vstReady();
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
-  await ensureLibs(); await ensureDerivedAll();
+  await ensureLibs(true); await ensureDerivedAll();
   const probe = { sampleRate: sr }, latF = rtLatencyFor(probe, toMaster);
   const len = Math.max(1, Math.ceil((to - from + tail) * sr)), total = len + latF;
   const oc = new OfflineAudioContext(2, total, sr);
@@ -9928,7 +9944,7 @@ async function openLoadMeter() {
   const close = () => m.remove(); m.querySelector('.ok').onclick = close; m.addEventListener('pointerdown', e => { if (e.target === m) close(); });
   const list = m.querySelector('.ldl');
   try {
-    await ensureLibs(); await ensureDerivedAll();
+    await ensureLibs(true); await ensureDerivedAll();
     const from = UI.pos, trs = P.tracks.filter(t => t.type !== 'lyric' && t.type !== 'bus' && t.clips.length), res = [];
     await measureTrackLoad(trs[0] || null, from, 0.3); // warm up
     for (const tr of trs) { if (!m.isConnected) return; res.push([tr, await measureTrackLoad(tr, from, 1)]); list.querySelector('.note').textContent = `測っています… ${res.length}/${trs.length}`; }
@@ -11736,7 +11752,7 @@ function natWavBuf(bytes) { // 32-bit float stereo WAV from the helper
 }
 async function nativeRender({ from, to, tail = 0, sr }) {
   const why = natSongWhy(); if (why) throw new Error(why + 'はまだ新しいエンジンで扱えません');
-  await ensureLibs(); await ensureDerivedAll();
+  await ensureLibs(true); await ensureDerivedAll();
   // the settings of plug-in windows that are open go into the song first
   for (const t of P.tracks) { if (vstHasPlug(t)) await vstSettle(t.id, t.inst.p); for (const f of t.fx || []) if (f.type === 'vst') await vstSettle('f-' + f.id, f.p); }
   for (const f of P.master.fx || []) if (f.type === 'vst') await vstSettle('f-' + f.id, f.p);
@@ -12227,7 +12243,7 @@ async function natWaRender(o) {
   const t0 = performance.now();
   if (typeof vstReady === 'function') await vstReady();
   if (typeof tstUsed === 'function' && tstUsed() && typeof tstLoad === 'function') await tstLoad();
-  await ensureLibs(); await ensureDerivedAll();
+  await ensureLibs(true); await ensureDerivedAll();
   const vst = typeof rtNeeded === 'function' && rtNeeded();
   const latF = vst ? rtLatencyFor({ sampleRate: sr }, toMaster) : 0;
   const len = Math.max(1, Math.ceil((to - from + tail) * sr)), total = len + latF;
