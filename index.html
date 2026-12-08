@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612080900">
+<meta name="gd-build" content="202612081010">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -3010,7 +3010,15 @@ async function openHistory() {
 const savedSrc = new Set();
 let asTimer = null;
 function autosaveSoon() { clearTimeout(asTimer); asTimer = setTimeout(autosave, 1500); }
+// a song from last time is waiting for 復元/破棄: never overwrite it with the empty start-up song
+// (an update switch right after start saved the empty song over it, 2026-12-08)
+let restorePending = null;
+async function keepPending() {
+  const j = restorePending; restorePending = null; if (!j) return;
+  try { const p = JSON.parse(j); const t = Date.now(); await idbPut('hist:' + t, { t, why: '復元しなかった曲', name: p.name || '無題の曲', tracks: p.tracks.length, snap: j }); } catch (e) {}
+}
 async function autosave() {
+  if (restorePending) { if (!P.tracks.length) return; await keepPending(); }
   for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); await idbPut('src:' + id, { name: s.name, bytes: s.bytes }); savedSrc.add(id); }
   await idbPut('project', snapshot());
   if (Date.now() - histLast > HIST_EVERY) { if (!histLast) histLast = Date.now(); else histAdd('自動'); }
@@ -3019,14 +3027,14 @@ async function checkRestore() {
   const j = await idbGet('project'); if (!j) return;
   const p = JSON.parse(j); if (!p.tracks || !p.tracks.length) return;
   $('#restoreMsg').textContent = '前回の「' + p.name + '」が残っています。';
-  $('#restore').hidden = false;
+  $('#restore').hidden = false; restorePending = j;
   $('#restoreYes').onclick = async () => {
-    $('#restore').hidden = true; toast('復元中…', 60000);
+    $('#restore').hidden = true; restorePending = null; toast('復元中…', 60000);
     const need = srcIdsOf(p);
     for (const id of need) { const s = await idbGet('src:' + id); if (s) { await addSource(s.name, s.bytes, id); savedSrc.add(id); } }
     P = p; H.u = []; H.r = []; afterLoad(); UI.savedSnap = ''; updTitle(); toast('復元しました（ファイルにはまだ保存されていません）', 3000);
   };
-  $('#restoreNo').onclick = async () => { $('#restore').hidden = true; await idbClear(); };
+  $('#restoreNo').onclick = async () => { $('#restore').hidden = true; await keepPending(); await idbClear(); };
   // the page was just switched to a new version (or reloaded to install a fix): the song comes back by itself
   let auto = 0; try { auto = Number(localStorage.getItem('gdaw:autorestore')) || 0; localStorage.removeItem('gdaw:autorestore'); } catch (e) {}
   if (auto && Date.now() - auto < 10 * 60 * 1000) $('#restoreYes').onclick();
