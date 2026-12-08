@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612080615">
+<meta name="gd-build" content="202612080900">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -10596,7 +10596,7 @@ function frzView(ctx, only) {
   const out = [];
   for (const t of P.tracks) {
     if (only) { if (only.has(t.id)) out.push(only.get(t.id)); continue; }
-    out.push(frzState(t) === 'ok' ? frzStandIn(t, FRZ.get(t.id)) : t);
+    out.push(frzState(t) === 'ok' && frzUsable(ctx, FRZ.get(t.id)) ? frzStandIn(t, FRZ.get(t.id)) : t);
   }
   return out;
 }
@@ -10637,8 +10637,8 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
-    FRZ.set(tr.id, { buf, from, len, sig }); if (typeof nl2Preload === 'function') nl2Preload(buf);
-    frzKeep(tr.id, { buf, from, len, sig });
+    const kept = frzKeep(tr.id, { buf, from, len, sig }); // (copies the samples before anything can let go of them)
+    frzMark(buf, tr.id, kept); FRZ.set(tr.id, { buf, from, len, sig }); if (typeof nl2Preload === 'function') nl2Preload(buf);
     return true;
   })();
   FRZ_JOB.set(tr.id, job);
@@ -10651,14 +10651,23 @@ async function freezeTrack(tr, { quiet = false } = {}) {
   }
 }
 // the frozen audio is kept on this PC (planar float32, exactly as rendered) so a restart does not render it all again
+// the page may let go of a freeze's samples once the live engine has them (natlive2.js nl2Release), but only after they are
+// safely in storage: _gdReload reads them back from there
+function frzMark(b, id, kept) {
+  b._gdReload = async () => { if (kept) await kept; const v = await idbGet('frz:' + id); if (!v || !v.ch) throw new Error('freeze not in storage'); return v.ch; };
+  if (kept) { const r = b._gdReload; b._gdReload = null; kept.then(ok => { if (ok) { b._gdReload = r; if (typeof NL2 !== 'undefined' && NL2.ctx && NL2.ctx._bw && NL2.ctx._bw.has(b) && !NL2.ctx._pre.size && typeof nl2Release === 'function') nl2Release(b); } }); }
+}
+// a stand-in whose samples the page let go of plays only on the live engine (which has them); any other graph (a bounce,
+// a meter, the old engine) plays the track itself
+const frzUsable = (ctx, f) => !(f && f.buf && f.buf._gdGone) || !ctx || (typeof LiveCtx === 'function' && ctx instanceof LiveCtx);
 async function frzKeep(id, f) {
   try { const b = f.buf, ch = []; for (let c = 0; c < b.numberOfChannels; c++) ch.push(b.getChannelData(c).slice());
-    await idbPut('frz:' + id, { sig: f.sig, from: f.from, len: f.len, sr: b.sampleRate, ch }); } catch (e) { console.warn('freeze keep', e); }
+    await idbPut('frz:' + id, { sig: f.sig, from: f.from, len: f.len, sr: b.sampleRate, ch }); return true; } catch (e) { console.warn('freeze keep', e); return false; }
 }
 async function frzLoad(t) {
   try { const v = await idbGet('frz:' + t.id); if (!v || v.sig !== frzSig(t) || !v.ch || !v.ch.length || (typeof ac !== 'undefined' && ac && v.sr !== ac.sampleRate)) return false;
     const b = new AudioBuffer({ numberOfChannels: v.ch.length, length: v.ch[0].length, sampleRate: v.sr }); v.ch.forEach((d, c) => b.copyToChannel(d, c));
-    FRZ.set(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig }); if (typeof nl2Preload === 'function') nl2Preload(b); return true; } catch (e) { console.warn('freeze load', e); return false; }
+    frzMark(b, t.id, null); FRZ.set(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig }); if (typeof nl2Preload === 'function') nl2Preload(b); return true; } catch (e) { console.warn('freeze load', e); return false; }
 }
 function unfreezeTrack(tr) {
   idbDo('readwrite', st => st.delete('frz:' + tr.id));
@@ -12037,11 +12046,13 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
   // notes and fades queued behind them are not held up when playback starts (ops still wait for the ones they use)
   preload(b) {
     if (!b || this._bw.has(b)) return; const id = ++this._nb; this._bw.set(b, id); this._finB.register(b, id);
-    const p = this._lane = this._lane.then(async () => { await this._ready; await this._sendBuf(id, b); }).catch(e => console.warn('native live preload', e)).finally(() => this._pre.delete(id));
+    const p = this._lane = this._lane.then(async () => { await this._ready; const r = await this._sendBuf(id, b); if (r && r.ok) nl2Release(b); }).catch(e => console.warn('native live preload', e)).finally(() => this._pre.delete(id));
     this._pre.set(id, p);
   }
   async _sendBuf(id, b) {
-    const n = b.length, d = new Float32Array(n * b.numberOfChannels); for (let c = 0; c < b.numberOfChannels; c++) d.set(b.getChannelData(c), c * n);
+    // a freeze whose samples the page already let go of (nl2Release) is read back from this PC's storage
+    const chs = b._gdGone && b._gdReload ? await b._gdReload() : null;
+    const n = b.length, d = new Float32Array(n * b.numberOfChannels); for (let c = 0; c < b.numberOfChannels; c++) d.set(chs ? chs[c] : b.getChannelData(c), c * n);
     this.fl.mb += d.byteLength / 1048576; return this._send('lbuf', [id, b.sampleRate, b.numberOfChannels, n], d);
   }
   _curve(c) { let id = this._cw.get(c); if (!id) { id = ++this._nc; this._cw.set(c, id); this._finC.register(c, id); this._newC.push([id, c]); } return id; }
@@ -12083,6 +12094,14 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
   }
 }
 let nl2Dec = null;
+// A freeze lives in the engine once sent, and in this PC's storage (IndexedDB 'frz:<id>'); the page's own copy of the
+// samples (~40 MB a track) is then only dead weight, so it is let go of (the AudioBuffer keeps its length and rate; its
+// channel data is detached). Anything else that needs the samples later reads them back (b._gdReload), or plays the
+// track unfrozen (perf.js frzUsable)
+function nl2Release(b) {
+  if (!b || !b._gdReload || b._gdGone) return;
+  try { const bufs = []; for (let c = 0; c < b.numberOfChannels; c++) bufs.push(b.getChannelData(c).buffer); structuredClone(bufs, { transfer: bufs }); b._gdGone = true; } catch (e) { console.warn('freeze release', e); }
+}
 function nl2Preload(b) { if (NL2.ctx && b) NL2.ctx.preload(b); }
 const LIVE_AHEAD = 0.15; // s
 // the engine's live graph, started at the sound card's rate; returns the context `ac` becomes, or null (old path)
