@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081110">
+<meta name="gd-build" content="202612081140">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -5697,7 +5697,7 @@ function knobMenu(e, path) {
 window.addEventListener('keydown', e => { if (e.key === 'Escape' && MIDI_LEARN) { MIDI_LEARN = null; document.querySelectorAll('.knob.learn').forEach(k => k.classList.remove('learn')); toast('割り当てをやめました', 1200); e.stopPropagation(); } }, true);
 
 // light mode thins the unison while playing live (5 or 7 stacked voices -> 3); export and freeze keep the full sound
-function liveUni(ctx, n) { return UI.lite && n > 3 && isRtCtx(ctx) ? 3 : n; }
+function liveUni(ctx, n) { return n; } // 軽量モード no longer thins unison: playback sounds like the export
 
 // can this voice's unison stack run in the Rust oscillator bank? (plain waves, no per-voice detune spread or FM into it)
 let UNI_OFF = false;
@@ -10543,7 +10543,7 @@ function setFastVoice(on) { FULLV_OFF = !on; try { localStorage.setItem('gdaw:fa
    the same settings); exports and normal mode keep the convolver. */
 const RVB_FDN = { room: [0.55, -14.9], hall: [1, -13.25], plate: [0.7, -14.5], church: [1.4, -11.9] }; // size, output level at a 2 s tail (dB, measured against genIR)
 function lightVerbOK(ctx) {
-  return UI.lite && isRtCtx(ctx) && GD_WASM_MOD && !GD_WASM_OFF && aqReady.has(ctx);
+  return false; // ui (2026-12-08): playback must never swap reverbs; 軽量モード only lightens the screen now
 }
 function fdnArgs(ctx, type, dec, damp) {
   const R = RVB[type] || RVB.hall, F = RVB_FDN[type] || RVB_FDN.hall;
@@ -10897,8 +10897,6 @@ async function askKitRoot() {
    than live playback costs. While it measures, its context now counts as live. For the heaviest tracks it also
    measures the track once without each effect, to name the effect (or the instrument) that costs the most. */
 let LOADM_CTX = null;
-{ const _lu = liveUni; liveUni = function (ctx, n) { return ctx && ctx === LOADM_CTX && UI.lite && n > 3 ? 3 : _lu(ctx, n); }; }
-{ const _lv = lightVerbOK; lightVerbOK = function (ctx) { if (ctx && ctx === LOADM_CTX) return UI.lite && GD_WASM_MOD && !GD_WASM_OFF && aqReady.has(ctx); return _lv(ctx); }; }
 { const _OAC = OfflineAudioContext; let arm = false;
   window.OfflineAudioContext = function (...a) { const c = new _OAC(...a); if (arm) { LOADM_CTX = c; arm = false; } return c; };
   window.OfflineAudioContext.prototype = _OAC.prototype; Object.setPrototypeOf(window.OfflineAudioContext, _OAC);
@@ -12620,7 +12618,7 @@ function setLite(on, quietly) {
   UI.lite = !!on; try { localStorage.setItem('gdaw:lite', on ? '1' : '0'); } catch (e) {}
   $('#liteBtn').classList.toggle('on', UI.lite); document.body.classList.toggle('lite', UI.lite); UI.dirty = true;
   layout(); if (R.open) rollLayout();
-  if (!quietly) toast(UI.lite ? '軽量モード：オン（画面の更新を減らし、再生中だけシンセの重ね数（ユニゾン）を3までにし、リバーブを軽い方式に切り替えて、音が途切れにくくします。書き出しはいつもの音のまま）' : '軽量モード：オフ', 5000);
+  if (!quietly) toast(UI.lite ? '軽量モード：オン（画面の更新を減らして軽くします。音は変わりません）' : '軽量モード：オフ', 5000);
 }
 $('#liteBtn').onclick = () => setLite(!UI.lite);
 function frame(now) {
