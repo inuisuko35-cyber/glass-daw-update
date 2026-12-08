@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081140">
+<meta name="gd-build" content="202612081300">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8502,7 +8502,7 @@ function rtMake(ctx, key, id, hasIn, params, auto) {
   // live mode v2 (natlive2.js): the node runs in the engine and calls the plug-in itself; notes go as port messages
   // an export rendered by the engine (natwa.js): the plug-in is called in place; notes go as port messages too
   if (natWaCtx(ctx)) { s.direct = true; s.pend = []; rtAuSend(s, true); }
-  else if (!offline && typeof LiveCtx === 'function' && ctx instanceof LiveCtx) { rtStart(s); s.direct = true; rtTpSend(s, true); rtAuSend(s, true); }
+  else if (!offline && typeof LiveCtx === 'function' && ctx instanceof LiveCtx) { rtStart(s); s.direct = true; s.pend = []; rtTpSend(s, true); rtAuSend(s, true); }
   else if (!offline) { rtStart(s); if (rtDirectOk()) window.desktop.vstPort({ id, k: key + '#' + s.gen }); }
   return s;
 }
@@ -12646,7 +12646,7 @@ renderHeads(); renderInsp(); syncTopBar(); updUndo(); layout();
 (() => { let v = null; try { v = localStorage.getItem('gdaw:lite'); } catch (e) {} setLite(v == null ? (navigator.hardwareConcurrency || 8) <= 4 : v === '1', true); })();
 requestAnimationFrame(frame);
 checkRestore();
-window.addEventListener('beforeunload', e => { if (isUnsaved() && P.tracks.length) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => { if (!UI.reloadSaved && isUnsaved() && P.tracks.length) { e.preventDefault(); e.returnValue = ''; } });
 markSaved();
 // desktop: open a .gdaw given on the command line / double-clicked while the app runs
 if (window.desktop && window.desktop.startFile) {
@@ -12673,6 +12673,12 @@ pane.addEventListener('wheel', e => {
   if (pane.scrollWidth > pane.clientWidth + 1 && pane.scrollHeight <= pane.clientHeight + 1) { pane.scrollLeft += e.deltaY; e.preventDefault(); }
 }, { passive: false });
 
+// switch to a new page version: the song is put in the autosave first and comes back by itself after the reload,
+// so the "保存していない変更があります" question is skipped (only when that save worked)
+async function gdReloadSaved() {
+  try { await autosave(); localStorage.setItem('gdaw:autorestore', String(Date.now())); UI.reloadSaved = true; } catch (e) { console.error(e); }
+  window.desktop.reloadPage();
+}
 // updates (Windows app): the newest page is downloaded in the background; it is used from the next start, or now if you say so
 async function appUpdate(manual) {
   if (!(window.desktop && window.desktop.update)) return;
@@ -12684,7 +12690,7 @@ async function appUpdate(manual) {
   if (r.needZip) { toast('大きめの更新があります。今回だけZIPをダウンロードして入れ直してください。' + (r.note ? '（' + r.note + '）' : ''), 9000); return; }
   if (r.updated) {
     const msg = '新しいバージョンを入れました。' + (r.note ? '\n\n' + r.note : '') + '\n\n今すぐ切り替えますか？（あとでアプリを開き直しても切り替わります）';
-    if (confirm(msg)) { try { await autosave(); localStorage.setItem('gdaw:autorestore', String(Date.now())); } catch (e) {} window.desktop.reloadPage(); } else toast('次に開いたときに新しいバージョンになります', 4000);
+    if (confirm(msg)) gdReloadSaved(); else toast('次に開いたときに新しいバージョンになります', 4000);
   }
 }
 setTimeout(() => appUpdate(false), 6000);
