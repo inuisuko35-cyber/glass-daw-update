@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081010">
+<meta name="gd-build" content="202612081040">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8424,6 +8424,7 @@ async function vstRelocate(p) {
 }
 // a plug-in instance in the helper, opened with the given settings (reopened when they change, e.g. after undo)
 async function vstEnsure(id, p) {
+  VST_USED.set(id, Date.now());
   const o = VST.open.get(id);
   if (o && o.cid === p.cid && o.state === (p.state || '')) return true;
   if (o) await vstCall({ op: 'close', id });
@@ -8431,8 +8432,26 @@ async function vstEnsure(id, p) {
   let r = await vstCall({ op: 'open', id, path: p.path, cid: p.cid, state: p.state || '' });
   if (!r.ok) { const q = await vstRelocate(p); if (q) r = await vstCall({ op: 'open', id, path: p.path, cid: p.cid, state: p.state || '' }); }
   if (!r.ok) { VST.errs.set(id, r.error); VST.open.delete(id); return false; }
-  VST.errs.delete(id); VST.open.set(id, { cid: p.cid, state: p.state || '' }); return true;
+  VST.errs.delete(id); VST.open.set(id, { cid: p.cid, state: p.state || '' }); VST_USED.set(id, Date.now()); return true;
 }
+// memory: plug-ins of frozen tracks are closed after a while unused (Vital ~135 MB, Virtual Pianist ~560 MB each;
+// on ui's PC every VST track was frozen and all 14 instances stayed open, ~1.3 GB). Every use goes through vstEnsure,
+// which opens the instance again with the track's saved settings, so nothing sounds different.
+const VST_USED = new Map(), VST_IDLE_MS = 90000;
+function vstOwner(id) { for (const t of P.tracks) { if (t.id === id) return t; for (const f of t.fx || []) if ('f-' + f.id === id) return t; } return null; }
+function vstIdleClose() {
+  if (!vstOk() || VST.running || VST.pending.size) return;
+  if ((typeof OFF_BUSY !== 'undefined' && OFF_BUSY) || (typeof FRZ_JOB !== 'undefined' && FRZ_JOB.size)) return;
+  const ex = document.getElementById('exportModal'); if (ex && !ex.hidden) return;
+  const busy = new Set(); for (const s of RT.streams.values()) busy.add(s.id);
+  const now = Date.now(), missing = vstMissing();
+  for (const id of [...VST.open.keys()]) {
+    if (busy.has(id) || VST.editing.has(id) || now - (VST_USED.get(id) || 0) < VST_IDLE_MS) continue;
+    const t = vstOwner(id); if (!t || typeof frzState !== 'function' || frzState(t) !== 'ok' || missing.some(m => m.tr === t)) continue;
+    VST.open.delete(id); RT.ready.delete(id); VST_BASE.delete(id); vstCall({ op: 'close', id });
+  }
+}
+setInterval(() => { try { vstIdleClose(); } catch (e) { console.error(e); } }, 30000);
 async function rtStart(s) {
   if (s.starting) return s.starting;
   s.starting = (async () => {
