@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081300">
+<meta name="gd-build" content="202612081340">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -12069,6 +12069,20 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     for (const id of o.ended || []) { const n = this._nodes.get(id) && this._nodes.get(id).deref(); if (n && typeof n.onended === 'function') { try { n.onended({ target: n }); } catch (e) { console.warn(e); } } }
     for (const [id, pk, rms] of o.taps || []) this._meters.set(id, [pk, rms]);
     NL2.eng = o;
+    // a plug-in the engine could not call (its instance had stopped streaming in the helper: 13,000 failed blocks = crackle on
+    // ui's PC, 2026-12-08) is set up again: the page's tick then sends 'stream' once more. At most every 5 s per plug-in
+    if (o.vst_fail && typeof RT !== 'undefined') {
+      const seen = NL2.vf || (NL2.vf = new Map()), now = performance.now();
+      for (const x of o.vst_fail) {
+        const i = String(x).lastIndexOf(':'), vid = String(x).slice(0, i), n = Number(String(x).slice(i + 1)) || 0, w = seen.get(vid);
+        if (!w) { seen.set(vid, { n, at: -1e9 }); continue; }
+        if (n > w.n && now - w.at > 5000) {
+          for (const st of RT.streams.values()) if (!st.offline && String(st.id).replace(/[^\w-]/g, '').slice(0, 40) === vid) { RT.ready.delete(st.id); console.warn('engine: plug-in calls failing, restarting its stream', st.id, n - w.n); }
+          w.at = now;
+        }
+        w.n = n;
+      }
+    }
     // the engine frees a finished note's nodes when the page's objects for them are garbage-collected (gc ops); an idle page
     // can go a long time without a collection, and thousands of dead nodes piled up in the engine (playback went silent).
     // While stopped, ask for one now and then (main.js starts the page with --expose-gc; a pause here does not touch the audio)

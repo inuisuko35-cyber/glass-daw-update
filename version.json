@@ -1,8 +1,8 @@
 {
- "build": 202612081300,
- "sha256": "d41c6fce76d56ede04f20acd479cf41bafc3b7617aa9d90f0dbc432ca5c363d1",
+ "build": 202612081340,
+ "sha256": "cad6d397c04968cd144d15a07ab9f492ff96cfafdf48020c99394d6bcaf138b8",
  "shell": 2,
- "note": "新エンジン再生中、リアルタイムのVSTを鍵盤やピアノロールで鳴らすと「問題が起きました（push）」が出ていたのを修正。切り替え時の「保存していない変更」確認も出ないように",
+ "note": "新エンジン再生中、リアルタイムのVSTがつながらなくなって音割れしたとき、自動でつなぎ直すように",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
