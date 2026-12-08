@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612080112">
+<meta name="gd-build" content="202612080259">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glass DAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8256,7 +8256,7 @@ setInterval(() => { if (vstOk() && P.tracks.some(vstHasPlug) && vstMissing().len
 async function vstReady() { if (!vstOk() || !P.tracks.some(t => vstHasPlug(t) && !rtOn(t))) return; for (let i = 0; i < 600 && (vstMissing().length || VST.running); i++) { vstWork(); await new Promise(r => setTimeout(r, 200)); } }
 
 // playback: each rendered clip plays once per pass, from wherever the pass starts
-const VST_STARTED = new Map();
+const VST_STARTED = new Map(), VST_OFF = new WeakMap();
 function scheduleVst(ctx, G, from, to, when, out) {
   const live = ctx === (typeof ac !== 'undefined' ? ac : null), pass = live ? T.passCtx : null;
   for (const tr of P.tracks) {
@@ -8266,6 +8266,9 @@ function scheduleVst(ctx, G, from, to, when, out) {
       const b = VST.bufs.get(vstKey(tr, c)); if (!b || b === 'empty') continue;
       const cs = c.start, ce = cs + b.duration; if (ce <= from || cs >= to) continue;
       const sk = c.id + ':' + pass; if (live) { if (VST_STARTED.get(sk) === pass) continue; VST_STARTED.set(sk, pass); if (VST_STARTED.size > 2000) VST_STARTED.clear(); }
+      // a render scheduled in chunks (engine.js renderOffline, natwa.js) asks for every window the clip overlaps: start it once,
+      // or each later window added another copy of the whole rest of the clip on top (louder and louder, and slow)
+      else { let s = VST_OFF.get(ctx); if (!s) VST_OFF.set(ctx, s = new Set()); if (s.has(c.id)) continue; s.add(c.id); }
       const src = ctx.createBufferSource(), g = gn(ctx, db2g(tr.inst.p.vol || 0)); src.buffer = b; chain(src, g, clipOut(ctx, c, t.inp));
       const off = Math.max(0, from - cs); src.start(when + Math.max(0, cs - from), off); if (out) track(out, src);
     }
@@ -12149,17 +12152,20 @@ async function natWaRender(o) {
   const rc = new RecCtx(sr, total);
   await loadWorklet(rc);
   const G = buildGraph(rc, { mix, toMaster, masterFx });
-  // the same scheduling as renderOffline: a second ahead at each half second (recorded as ['sus', t] batches)
-  let done = Math.min(to, from + 1), ticks = 0;
+  // the same scheduling as the export it replaces (recorded as ['sus', t] batches): with plug-ins (vstrt.js renderOffline)
+  // the whole song at once, without (engine.js renderOffline) a second ahead at each half second. Clips cut into windows
+  // come out a little different from whole ones, so the two must not be mixed up
+  let done = vst ? to : Math.min(to, from + 1), ticks = 0;
   const bpmAll = t => { for (const s of RT.streams.values()) if (s.ctx === rc) s.node.port.postMessage({ t: 'bpm', v: 60 / bsAt(Math.max(0, from + t)) }); };
   scheduleAll(rc, G, from, done, 0, null);
-  const tick = t => offAt(rc, t, () => { ticks++; bpmAll(t); const upto = Math.min(to, from + t + 1); if (upto > done + 1e-6) { scheduleAll(rc, G, done, upto, done - from, null); done = upto; } if (done < to - 1e-6) tick(t + 0.5); });
-  if (done < to - 1e-6) tick(0.5);
+  const tick = t => offAt(rc, t, () => { ticks++; bpmAll(t); const upto = Math.min(to, from + t + 1); if (upto > done + 1e-6) { scheduleAll(rc, G, done, upto, done - from, null); done = upto; } if (from + t + 0.5 < to - 1e-6) tick(t + 0.5); });
+  if (from + 0.5 < to - 1e-6) tick(0.5);
   for (const s of G.starters) s.start(0, from);
   const streams = [...RT.streams.values()].filter(s => s.ctx === rc);
   for (const s of streams) { s.from = from; s.node.port.postMessage({ t: 'tp', playing: true, at: 0, pass: -from, bpm: 60 / bsAt(Math.max(0, from)) }); }
   // the callbacks run as microtasks while recording: wait until the whole song is scheduled
-  for (let k = 0; done < to - 1e-6 && k < 100000; k++) await new Promise(r => setTimeout(r, 0));
+  let nT = 0; for (let t = 0.5; from + t < to - 1e-6; t += 0.5) nT++;
+  for (let k = 0; (done < to - 1e-6 || ticks < nT) && k < 100000; k++) await new Promise(r => setTimeout(r, 0));
   rc.startRendering(); const ops = rc.ops.slice(); // late ops (a voice's tidy-up timer) are not part of the render
   const cleanup = () => { for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); } };
   try {
