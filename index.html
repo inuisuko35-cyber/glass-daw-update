@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612081620">
+<meta name="gd-build" content="202612090145">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -4061,6 +4061,8 @@ tl.addEventListener('dblclick', e => {
   if (!h.tr) { showAddTrack({ x: e.clientX, y: e.clientY }); return; }
   if (h.c && h.c.notes) { isStepTrack(h.tr) ? openSteps(h.tr, h.c) : openRoll(h.tr, h.c); return; }
   if (h.c && h.c.text != null) { editLyric(h.tr, h.c); return; }
+  // an audio clip: double-click deletes it (ui 2026-12-09; Ctrl+Z brings it back)
+  if (h.c && h.c.src != null && !h.c.notes) { if (UI.clipAdded === h.c.id && performance.now() - UI.clipAddedAt < 700) return; const tr = h.tr, c = h.c; act(() => { const i = tr.clips.indexOf(c); if (i >= 0) tr.clips.splice(i, 1); UI.sel.delete(c.id); }); return; }
   if (!h.c && isLyric(h.tr)) { const br = barLenAt(xT(x)); let c; act(() => { c = newLyric(h.tr, barFloor(xT(x)), br); UI.sel = new Set([c.id]); }, { live: true }); editLyric(h.tr, c, true); return; }
   if (!h.c && h.tr && h.tr.type === 'midi') {
     let c; act(() => { c = newMidiClip(h.tr, barFloor(xT(x)), 1); UI.sel = new Set([c.id]); });
@@ -4071,7 +4073,7 @@ tl.addEventListener('dblclick', e => {
     const t = xT(x), own = h.tr.clips.filter(c => UI.sel && UI.sel.has(c.id));
     const src = own[0] || h.tr.clips.filter(c => c.start <= t).sort((a, b) => b.start - a.start)[0] || h.tr.clips.slice().sort((a, b) => a.start - b.start)[0];
     let at = t; if (P.snap !== 'off') { const sg = segAt(t), g = P.snap === 'bar' ? sg.num * sg.bs : sg.bs * 4 / Number(P.snap); at = sg.t0 + Math.floor((t - sg.t0) / g + 1e-6) * g; }
-    act(() => { const n = cloneClip(src); n.start = Math.max(0, at); h.tr.clips.push(n); UI.sel = new Set([n.id]); }, { live: true });
+    act(() => { const n = cloneClip(src); n.start = Math.max(0, at); h.tr.clips.push(n); UI.sel = new Set([n.id]); UI.clipAdded = n.id; UI.clipAddedAt = performance.now(); }, { live: true });
   } else if (!h.c && h.tr && h.tr.type === 'audio') { UI.importAt = { lane: h.lane, t: snapT(xT(x)) }; ensureAC(); $('#fileWav').click(); }
 });
 tl.addEventListener('pointerdown', e => {
