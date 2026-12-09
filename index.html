@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612091340">
+<meta name="gd-build" content="202612091410">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -12090,7 +12090,6 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     // the sound card went away mid-play and the helper opened it (or another one) again (vsthost 19+): a different rate
     // means a new graph at that rate; say it once so a stopped playhead is not a mystery
     if (this._devLost == null) this._devLost = o.dev_lost || 0; else if (o.dev_lost > this._devLost) { this._devLost = o.dev_lost; try { toast('出力デバイスが切り替わったので、つなぎ直しました'); } catch (e) {} }
-    if (o.dev_up && o.dev_sr && Math.abs(o.dev_sr - this.sampleRate) > 0.5 && NL2.ctx === this && !this._srMove) { this._srMove = 1; nl2Restart(o.dev_sr); }
     // a plug-in the engine could not call (its instance had stopped streaming in the helper: 13,000 failed blocks = crackle on
     // ui's PC, 2026-12-08) is set up again: the page's tick then sends 'stream' once more. At most every 5 s per plug-in
     if (o.vst_fail && typeof RT !== 'undefined') {
@@ -12167,7 +12166,6 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     const o = await this._send('out', [name]); if (!o || !o.ok) throw new Error((o && o.error) || 'no output');
     if (name && o.o && o.o.dev !== name) { await this._send('out', ['']); throw new Error('output not found'); }
     if (o.o && o.o.lat) this.outputLatency = o.o.lat;
-    if (o.o && o.o.sr && Math.abs(o.o.sr - this.sampleRate) > 0.5 && NL2.ctx === this) nl2Restart(o.o.sr); // another rate: a new graph at its rate
   }
 }
 let nl2Dec = null;
@@ -12181,19 +12179,21 @@ function nl2Release(b) {
 }
 function nl2Preload(b) { if (NL2.ctx && b) NL2.ctx.preload(b); }
 const LIVE_AHEAD = 0.15; // s
+const NL2_SR = 48000; // the live graph's rate (freezes and VST renders are made at it)
 // the engine's live graph, started at the sound card's rate; returns the context `ac` becomes, or null (old path)
 function nl2Ctx() {
   if (!nl2Wanted() || !nl2Avail()) return null;
   const send = (cmd, args, data) => window.desktop.vst({ op: 'eng', cmd, args, files: data ? [['d', data]] : undefined }).then(r => { if (!r || !r.ok) console.warn('native live', cmd, r && r.error); return r; });
-  // the sound card's rate is not known before eng out answers: assume 48000 and correct on the first answer (a new
-  // empty graph is made then, before anything was built on it)
-  let sr0 = 48000; try { sr0 = Number(localStorage.getItem('gdaw:nl2sr')) || 48000; } catch (e) {}
-  let c = new LiveCtx(sr0, send);
+  // the graph always runs at NL2_SR, whatever the sound card runs at; the helper (vsthost 21+) converts to the card's
+  // rate. Following the card (2026-12-09) re-made every freeze at 44100 for Bluetooth headphones and one at 16000 when
+  // they dropped to hands-free mode = muffled crash/riser on ui's PC. Sound must not depend on the output device
+  let c = new LiveCtx(NL2_SR, send);
   NL2.ctx = c;
   (async () => {
     const o = await send('out'); if (!o || !o.ok) { NL2.err = (o && o.error) || 'no output'; return; }
     const sr = o.o && o.o.sr; NL2.sr = sr || 0; if (o.o && o.o.lat) c.outputLatency = o.o.lat;
-    if (sr && Math.abs(sr - c.sampleRate) > 0.5) { nl2Restart(sr, o.o.lat); return; } // the sound card runs at another rate: start over at its rate
+    // an older helper (no "rs" in its answer) cannot convert rates: then the graph must run at the card's rate (old way)
+    if (sr && !o.o.rs && Math.abs(sr - c.sampleRate) > 0.5) { nl2Restart(sr, o.o.lat); return; }
     await nl2Go(c, send);
   })();
   return c;

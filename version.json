@@ -1,8 +1,8 @@
 {
- "build": 202612091340,
- "sha256": "75522d6a45ddac0c21e3f38e0253b6bf8b7f12e5b74d5d60088f5664257ed5a9",
+ "build": 202612091410,
+ "sha256": "1748634a5d4d2cd65598e3fb1d0423ece925f494431c0a99851b119b72c564dc",
  "shell": 2,
- "note": "再生中に出力デバイスが切り替わると再生バーが止まる問題を修正",
+ "note": "再生の音質が出力デバイス（Bluetoothヘッドホンなど）で変わらないように修正",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
