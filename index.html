@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612090145">
+<meta name="gd-build" content="202612091340">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -12087,6 +12087,10 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     for (const id of o.ended || []) { const n = this._nodes.get(id) && this._nodes.get(id).deref(); if (n && typeof n.onended === 'function') { try { n.onended({ target: n }); } catch (e) { console.warn(e); } } }
     for (const [id, pk, rms] of o.taps || []) this._meters.set(id, [pk, rms]);
     NL2.eng = o;
+    // the sound card went away mid-play and the helper opened it (or another one) again (vsthost 19+): a different rate
+    // means a new graph at that rate; say it once so a stopped playhead is not a mystery
+    if (this._devLost == null) this._devLost = o.dev_lost || 0; else if (o.dev_lost > this._devLost) { this._devLost = o.dev_lost; try { toast('出力デバイスが切り替わったので、つなぎ直しました'); } catch (e) {} }
+    if (o.dev_up && o.dev_sr && Math.abs(o.dev_sr - this.sampleRate) > 0.5 && NL2.ctx === this && !this._srMove) { this._srMove = 1; nl2Restart(o.dev_sr); }
     // a plug-in the engine could not call (its instance had stopped streaming in the helper: 13,000 failed blocks = crackle on
     // ui's PC, 2026-12-08) is set up again: the page's tick then sends 'stream' once more. At most every 5 s per plug-in
     if (o.vst_fail && typeof RT !== 'undefined') {

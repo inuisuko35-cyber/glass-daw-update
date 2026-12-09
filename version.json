@@ -1,8 +1,8 @@
 {
- "build": 202612090145,
- "sha256": "c69da13baf23488752fe801dd5b91187a6952bb794558f8005cc64c48889cd2e",
+ "build": 202612091340,
+ "sha256": "75522d6a45ddac0c21e3f38e0253b6bf8b7f12e5b74d5d60088f5664257ed5a9",
  "shell": 2,
- "note": "音声クリップをダブルクリックで削除できるように（Ctrl+Zで戻せます）",
+ "note": "再生中に出力デバイスが切り替わると再生バーが止まる問題を修正",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
