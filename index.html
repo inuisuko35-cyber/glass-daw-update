@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612091410">
+<meta name="gd-build" content="202612101215">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1450,7 +1450,9 @@ function isRtCtx(ctx) { return (typeof AudioContext !== 'undefined' && ctx insta
 const SR = 44100, RULER = 50, MINLEN = 0.01; let TH = 84; // track row height: 84 normal, 56 slim (polish2.js)
 // samples are decoded at the sound card's own rate (often 48 kHz on Windows): a buffer at another rate is resampled
 // every time it plays, which made sample voices 1.4-2x heavier
-const DEC_SR = (() => { try { const c = new (window.AudioContext || window.webkitAudioContext)(); const r = c.sampleRate; c.close(); return r >= 22050 && r <= 192000 ? r : SR; } catch (e) { return SR; } })();
+// decodes and VST renders are made at the playback graph's rate. On the Rust engine (gdaw:natlive2) that is always 48000
+// (natlive2.js NL2_SR), never the sound card's rate: Bluetooth headphones (44100 / 16000) must not change the sound (ui 2026-12-09)
+const DEC_SR = (() => { try { if (localStorage.getItem('gdaw:natlive2') === '1') return 48000; } catch (e) {} try { const c = new (window.AudioContext || window.webkitAudioContext)(); const r = c.sampleRate; c.close(); return r >= 22050 && r <= 192000 ? r : SR; } catch (e) { return SR; } })();
 const COLORS = ['#7fb7ff','#ff9fc8','#7fe3c4','#b9a4ff','#ffc27a','#ff8f80','#8adcff','#cdeb8a'];
 const $ = s => document.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -8492,8 +8494,14 @@ async function rtStart(s) {
     const p = s.params(); if (!p || !p.cid) return false;
     if (!(await vstEnsure(s.id, p))) return false;
     if (RT.ready.get(s.id) === s.ctx.sampleRate + ':' + s.B) return true;
-    const r = await vstCall({ op: 'stream', id: s.id, sr: s.ctx.sampleRate, block: s.B });
+    // right after the app (and the helper) start, the helper's audio port can refuse the first connects: try again
+    let r = await vstCall({ op: 'stream', id: s.id, sr: s.ctx.sampleRate, block: s.B });
+    for (let k = 0; k < 4 && !r.ok && /audio connection/.test(r.error || ''); k++) {
+      await new Promise(f => setTimeout(f, 500 * (k + 1)));
+      r = await vstCall({ op: 'stream', id: s.id, sr: s.ctx.sampleRate, block: s.B });
+    }
     if (!r.ok) { VST.errs.set(s.id, r.error); return false; }
+    VST.errs.delete(s.id);
     RT.ready.set(s.id, s.ctx.sampleRate + ':' + s.B); s.started = true; return true;
   })().finally(() => { s.starting = null; });
   return s.starting;
