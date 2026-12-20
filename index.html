@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612101215">
+<meta name="gd-build" content="202612201230">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -957,6 +957,16 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 .loadm .ldwhy{font-size:12px;opacity:.75;margin:-4px 0 6px 14px}
 #afBtn{position:relative;font-size:14px;opacity:.5}#afBtn.on{opacity:1;color:#9fd8ff}
 #afBtn i{position:absolute;right:2px;bottom:1px;font-size:9px;font-style:normal;font-weight:700;color:#9fd8ff}
+.mcard .mauto{display:flex;flex-direction:column;gap:6px;flex:none;min-width:150px}
+.mcard .mauto .avs{height:22px;font-size:11px;padding:0 4px;border-radius:6px}
+.mth{display:flex;align-items:center;gap:6px;padding:0 10px 0 14px;background:rgba(255,210,122,.07);border-bottom:1px solid var(--edge-low);box-sizing:border-box}
+.mth .nm{color:#ffd27a;font-size:12px;font-weight:700;white-space:nowrap}
+.mth .avs{flex:1;min-width:0;height:22px;font-size:11px;padding:0 4px;border-radius:6px}
+.loadw{display:flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:13px;background:rgba(255,190,90,.14);color:var(--warm);font-size:11px;font-weight:700;white-space:nowrap;align-self:center}
+.loadw i{width:7px;height:7px;border-radius:50%;background:currentColor;animation:loadwP 1s ease-in-out infinite alternate}
+.loadw.ok{background:rgba(110,220,150,.14);color:var(--ok)}
+.loadw.ok i{animation:none}
+@keyframes loadwP{from{opacity:.25}to{opacity:1}}
 </style>
 </head>
 <body>
@@ -1507,6 +1517,7 @@ function normalize(p) {
     for (const f of [...t.fx]) { migrateFx(f); if (FX[f.type]) f.p = Object.assign(fxDefaults(f.type), f.p); }
     if (t.type === 'midi') { t.inst = t.inst || newInst('synth', 'rhodes'); t.inst.p = Object.assign(instDefaults(t.inst.type, t.inst.p.preset), t.inst.p); t.arp = Object.assign({ ...ARP_DEF }, t.arp); if (t.inst.type === 'pads') { const d = padsDefaults(); t.inst.p.pads = d.map((x, i) => Object.assign(x, (t.inst.p.pads || [])[i] || {})); } }
   }
+  if (typeof autoClean === 'function') autoClean(p.master);
   for (const f of p.master.fx) { migrateFx(f); if (FX[f.type]) f.p = Object.assign(fxDefaults(f.type), f.p); }
   return p;
 }
@@ -1528,7 +1539,7 @@ function undo() { end(); if (!H.u.length) return; H.r.push(snapshot()); P = JSON
 function redo() { end(); if (!H.r.length) return; H.u.push(snapshot()); P = JSON.parse(H.r.pop()); afterLoad(true); toast('やり直しました'); }
 function updUndo() { $('#undoBtn').disabled = !H.u.length; $('#redoBtn').disabled = !H.r.length; }
 function changed(opts = {}) {
-  for (const t of P.tracks) autoClean(t);
+  for (const t of P.tracks) autoClean(t); autoClean(P.master);
   if (!opts.live) { renderHeads(); renderInsp(); if (T.playing) replan(); }
   syncGraph(); syncTopBar(); UI.dirty = true; autosaveSoon(); updTitleSoon();
 }
@@ -2213,10 +2224,12 @@ function trackGain(tr) {
   }
   return autoPts(tr, 'vol') ? 1 : db2g(tr.vol); // automated volume lives on its own gain node
 }
+// the master fader: automated master volume lives on G.master.auto, and the fader then stays at 0 dB
+const masterGain = () => autoPts(P.master, 'vol') ? 1 : db2g(P.master.vol);
 // effects whose rebuild-only settings did not change are carried over from the old live graph, so a rebuild
 // (a new effect, a new track, an on/off switch) costs only what changed: a reverb takes ~100 ms to build
 const fxRsig = f => JSON.stringify([f.type, P.bpm, FX[f.type].p.filter(p => p.rb).map(p => f.p[p.k])]);
-const fxAutomated = id => P.tracks.some(t => t.auto && Object.keys(t.auto).some(k => k.startsWith('fx:' + id + ':') && t.auto[k] && t.auto[k].length));
+const fxAutomated = id => [...P.tracks, P.master].some(t => t.auto && Object.keys(t.auto).some(k => k.startsWith('fx:' + id + ':') && t.auto[k] && t.auto[k].length));
 // every instrument plays in a small room of its own (sampled instruments are recorded dry and sound boxy without it)
 function ambRoom(tr) { const I = tr.type === 'midi' && tr.inst; if (!I || !I.p) return 0; const d = (INST[I.type] && INST[I.type].p.find(p => p.k === 'room')); return d ? (I.p.room ?? d.def) : 0; }
 function ambFx(tr) { const r = ambRoom(tr); if (r <= 0.001) return null; return { id: 'amb:' + tr.id, type: 'reverb', on: true, p: Object.assign(fxDefaults('reverb'), { type: 'room', dec: 1.3, pre: 12, damp: 6500, lc: 220, mix: r }) }; }
@@ -2241,10 +2254,14 @@ function buildGraph(ctx, { mix = true, toMaster = null, masterFx = true, live = 
     }
     return n;
   };
-  const mIn = st(ctx), mFader = gn(ctx, db2g(P.master.vol));
-  addFx(masterFx ? P.master.fx : [], mIn).connect(mFader);
+  const mIn = st(ctx), mFader = gn(ctx, masterFx ? masterGain() : db2g(P.master.vol));
+  // full mix: master volume automation gets a gain node of its own (left at 1 = bit-identical when nothing is automated);
+  // renders without the master (stems, freezes) skip it, like they skip the master effects
+  let mAuto = null;
+  if (masterFx) { const ma = autoPts(P.master, 'vol'); mAuto = gn(ctx, ma ? db2g(autoAt(ma, 0)) : 1); addFx(P.master.fx, mIn).connect(mAuto); mAuto.connect(mFader); }
+  else addFx([], mIn).connect(mFader);
   mFader.connect(ctx.destination);
-  G.master = { inp: mIn, fader: mFader };
+  G.master = { inp: mIn, fader: mFader, auto: mAuto };
   const ambSends = [];
   for (const tr of P.tracks) {
     const va = autoPts(tr, 'vol'), pa = autoPts(tr, 'pan');
@@ -2282,7 +2299,7 @@ function buildGraph(ctx, { mix = true, toMaster = null, masterFx = true, live = 
 }
 function graphSig() {
   const fxSig = l => l.map(f => [f.id, f.type, f.on, FX[f.type] ? FX[f.type].p.filter(p => p.rb).map(p => f.p[p.k]) : 0]);
-  return JSON.stringify([P.bpm, P.master.fx.map(f => fxSig([f])), P.tracks.map(t => [t.id, t.type, fxSig(t.fx), Object.keys(t.sends || {}).filter(k => t.sends[k] > -60), Object.keys(t.auto || {}).filter(k => t.auto[k] && t.auto[k].length), t.out || '', t.inst && t.inst.type === 'synth' ? [t.inst.p.lfoT, t.inst.p.lfoR, t.inst.p.lfoS] : 0, Math.round(ambRoom(t) * 100)])]);
+  return JSON.stringify([P.bpm, P.master.fx.map(f => fxSig([f])), Object.keys(P.master.auto || {}).filter(k => P.master.auto[k] && P.master.auto[k].length), P.tracks.map(t => [t.id, t.type, fxSig(t.fx), Object.keys(t.sends || {}).filter(k => t.sends[k] > -60), Object.keys(t.auto || {}).filter(k => t.auto[k] && t.auto[k].length), t.out || '', t.inst && t.inst.type === 'synth' ? [t.inst.p.lfoT, t.inst.p.lfoR, t.inst.p.lfoS] : 0, Math.round(ambRoom(t) * 100)])]);
 }
 let liveSig = '';
 // the metronome waits as long as the music does: compressors and limiters on the master (and real-time VSTs)
@@ -2361,7 +2378,7 @@ function syncGraph() {
     if (!autoPts(tr, 'pan')) t.pan.pan.setTargetAtTime(tr.pan, now, 0.008);
     for (const [bus, g] of t.sends) g.gain.setTargetAtTime(db2g((tr.sends || {})[bus] ?? -60), now, 0.01);
   }
-  LG.master.fader.gain.setTargetAtTime(db2g(P.master.vol), now, 0.01);
+  LG.master.fader.gain.setTargetAtTime(masterGain(), now, 0.01);
 }
 // a knob moved: push the value straight into the running node (no rebuild)
 function liveFxParam(f, k, v) { const inst = LG && LG.fx.get(f.id); if (inst) { inst.set(k, v); if (inst.pv) inst.pv[k] = v; } }
@@ -2423,7 +2440,7 @@ function stopSources(at) { for (const s of T.srcs.splice(0)) { try { s.onended =
 // stopping or jumping while sound plays: dip the master for a few ms first so it never ends in a click
 function declick() {
   if (!ac || !LG || !LG.master) return 0;
-  const g = LG.master.fader.gain, now = ac.currentTime, v = db2g(P.master.vol);
+  const g = LG.master.fader.gain, now = ac.currentTime, v = masterGain();
   g.cancelScheduledValues(now); g.setValueAtTime(g.value, now); g.linearRampToValueAtTime(0, now + 0.012);
   g.setValueAtTime(0, now + 0.03); g.linearRampToValueAtTime(v, now + 0.045);
   return now + 0.014;
@@ -2574,12 +2591,15 @@ const safeName = s => (s || '無題').replace(/[\\/:*?"<>|]+/g, '_').trim() || '
 /* ============ automation: volume, pan and effect knobs that move over the song ============ */
 // tr.auto = { key: [{ t, v }] }   key: 'vol' | 'pan' | 'fx:<fxId>:<param>'   t = song seconds, v = the knob's own units
 // tr.av = the key shown in the lane (null = automation view closed)
+// P.master takes automation the same way (keys 'vol' and 'fx:<masterFxId>:<param>'); its lane is drawn under the last track
 const AUTO_VOL = { k: 'vol', l: '音量', min: -60, max: 6, def: 0, u: 'dB' };
 const AUTO_PAN = { k: 'pan', l: 'パン', min: -1, max: 1, def: 0, u: '' };
 const AUTO_PB = { k: 'pb', l: 'ピッチベンド', min: -12, max: 12, def: 0, u: '半音' };
 const AUTO_DT = 1 / 60; // automation is written to the audio params as ramps at this resolution
 
 function autoPts(tr, key) { const a = tr && tr.auto && tr.auto[key]; return a && a.length ? a : null; }
+const autoOwners = () => [...P.tracks, P.master]; // everything that can carry automation
+const autoLaneIdx = tr => tr === P.master ? P.tracks.length : P.tracks.indexOf(tr);
 function hasAuto(tr) { return !!(tr.auto && Object.values(tr.auto).some(a => a && a.length)); }
 function autoAt(pts, t) {
   if (t <= pts[0].t) return pts[0].v;
@@ -2606,7 +2626,7 @@ function autoCaps(type) {
 // everything the lane's menu offers for this track
 function autoParams(tr) {
   const out = [{ key: 'vol', def: AUTO_VOL, name: '音量' }];
-  out.push({ key: 'pan', def: AUTO_PAN, name: 'パン' });
+  if (tr !== P.master) out.push({ key: 'pan', def: AUTO_PAN, name: 'パン' });
   if (tr.type === 'midi' && tr.inst && !isDrumInst(tr.inst)) out.push({ key: 'pb', def: AUTO_PB, name: 'ピッチベンド' });
   for (const f of tr.fx) { if (!FX[f.type]) continue; for (const p of autoCaps(f.type)) out.push({ key: `fx:${f.id}:${p.k}`, def: p, name: FX[f.type].n + '：' + p.l, f }); }
   return out;
@@ -2628,6 +2648,13 @@ function autoFmt(d, v) {
 
 /* ---- audio: write the curves into the graph's params, chunk by chunk (live) or all at once (export) ---- */
 function autoTargets(G, tr, key) {
+  if (tr === P.master) { // only graphs that carry the master (full mix): stems and freezes are made before it
+    if (!G.master || !G.master.auto) return null;
+    if (key === 'vol') return v => [[G.master.auto.gain, db2g(v)]];
+    if (!key.startsWith('fx:')) return null;
+    const [, id, k] = key.split(':'), inst = G.fx.get(id); if (!inst || !inst.E || !P.master.fx.some(f => f.id === id)) return null;
+    return v => { inst.E.cap = []; try { inst.set(k, v); } catch (e) {} const c = inst.E.cap || []; inst.E.cap = null; return c; };
+  }
   const t = G.tracks.get(tr.id); if (!t) return null;
   if (key === 'vol') return v => [[t.auto.gain, db2g(v)]];
   if (key === 'pan') return v => [[t.pan.pan, clamp(v, -1, 1)]];
@@ -2636,7 +2663,7 @@ function autoTargets(G, tr, key) {
   return v => { inst.E.cap = []; try { inst.set(k, v); } catch (e) {} const c = inst.E.cap || []; inst.E.cap = null; return c; };
 }
 function scheduleAutomation(ctx, G, from, to, when) {
-  for (const tr of P.tracks) {
+  for (const tr of autoOwners()) {
     if (!tr.auto) continue;
     for (const key in tr.auto) {
       const pts = autoPts(tr, key); if (!pts) continue;
@@ -2652,7 +2679,7 @@ function scheduleAutomation(ctx, G, from, to, when) {
 // on play/stop: forget ramps that were scheduled ahead and park every automated param at the playhead's value
 function autoPark(at, pos) {
   if (!LG) return;
-  for (const tr of P.tracks) {
+  for (const tr of autoOwners()) {
     if (!tr.auto) continue;
     for (const key in tr.auto) {
       const pts = autoPts(tr, key); if (!pts) continue; const tg = autoTargets(LG, tr, key); if (!tg) continue;
@@ -2685,7 +2712,7 @@ function drawAutoLane(c, tr, y) {
   c.fillStyle = 'rgba(6,9,20,.62)'; c.fillRect(0, y, W, TH - 1);
   const pts = autoPts(tr, key), col = '#ffd27a';
   { // which value this line moves
-    const nm = '∿ ' + autoParams(tr).find(a => a.key === key).name; c.font = '600 10.5px ' + FONT; const w = c.measureText(nm).width + 12;
+    const nm = (tr === P.master ? '∿ マスター：' : '∿ ') + autoParams(tr).find(a => a.key === key).name; c.font = '600 10.5px ' + FONT; const w = c.measureText(nm).width + 12;
     c.fillStyle = 'rgba(255,210,122,.16)'; rr(c, 6, y + 4, w, 16, 5); c.fill(); c.fillStyle = '#ffd27a'; c.textBaseline = 'middle'; c.fillText(nm, 12, y + 12.5);
   }
   // the line: flat at the knob's value when there are no points yet
@@ -2718,13 +2745,13 @@ function drawAutoLane(c, tr, y) {
 let AD = null;
 function autoHit(tr, x, y) {
   const d = autoDef(tr, tr.av), pts = autoPts(tr, tr.av); if (!d || !pts) return null;
-  const ly = laneY(P.tracks.indexOf(tr)); let best = null, bd = 9;
+  const ly = laneY(autoLaneIdx(tr)); let best = null, bd = 9;
   for (const p of pts) { const dd = Math.hypot(tX(p.t) - x, autoY(d, p.v, ly) - y); if (dd < bd) { bd = dd; best = p; } }
   return best;
 }
 function autoDown(e, tr, x, y) {
   const d = autoDef(tr, tr.av); if (!d) return false;
-  const ly = laneY(P.tracks.indexOf(tr)), free = e.shiftKey || e.ctrlKey || e.metaKey;
+  const ly = laneY(autoLaneIdx(tr)), free = e.shiftKey || e.ctrlKey || e.metaKey;
   begin();
   tr.auto = tr.auto || {}; const key = tr.av;
   let p = autoHit(tr, x, y);
@@ -2735,7 +2762,7 @@ function autoDown(e, tr, x, y) {
     if (!pts.length && t > 0.01) pts.push({ t: 0, v: autoBase(tr, key) });
     p = { t, v: autoYV(d, y, ly) }; if (key === 'pb' && !(e.shiftKey || e.ctrlKey || e.metaKey)) p.v = Math.round(p.v); pts.push(p); pts.sort((a, b) => a.t - b.t); UI.autoAdded = p; UI.autoAddedAt = performance.now();
   }
-  UI.selTrack = tr.id;
+  if (tr !== P.master) UI.selTrack = tr.id;
   AD = { tr, key, p, d, ly, moved: false, x0: x, y0: y };
   UI.dirty = true; return true;
 }
@@ -2766,7 +2793,10 @@ function autoDelete(tr, p) {
 function toggleAuto(tr) {
   if (!tr || tr.type === 'lyric') return;
   act(() => { tr.av = tr.av ? null : (Object.keys(tr.auto || {})[0] || 'vol'); }, { live: true });
-  renderHeads(); UI.dirty = true;
+  if (tr === P.master && tr.av) { // the master lane sits under the last track: bring it into view
+    const y = RULER + P.tracks.length * TH; if (y + TH > tl.scrollTop + tl.clientHeight || y < tl.scrollTop + RULER) tl.scrollTop = Math.max(0, y + TH - tl.clientHeight + 8);
+  }
+  renderHeads(); if (tr === P.master && typeof renderInsp === 'function') renderInsp(); UI.dirty = true;
 }
 
 /* ============ audio clips: time-stretch (keep pitch) and pitch-shift (keep length) ============ */
@@ -3103,6 +3133,14 @@ function renderHeads() {
     el.addEventListener('pointerdown', e => headDragStart(e, tr, el));
     headList.appendChild(el);
   });
+  if (P.master.av) { // the master's automation lane, right under the last track (picked and closed here or in the master tab)
+    const m = el('div', 'mth', '<span class="nm">∿ マスター</span><select class="avs" title="どの値を動かすか"></select><button class="sm x" title="閉じる">×</button>');
+    m.style.height = TH + 'px';
+    const s = m.querySelector('select'); for (const a of autoParams(P.master)) { const o = document.createElement('option'); o.value = a.key; o.textContent = a.name + (autoPts(P.master, a.key) ? ' ∿' : ''); s.appendChild(o); }
+    s.value = P.master.av; s.onchange = () => { act(() => { P.master.av = s.value; }, { live: true }); s.blur(); renderHeads(); if (UI.tab === 'master') renderInsp(); UI.dirty = true; };
+    m.querySelector('.x').onclick = () => toggleAuto(P.master);
+    headList.appendChild(m);
+  }
   const add = el('div', 'addTh', ''); add.innerHTML = '<b>+</b>トラックを追加';
   add.onclick = () => showAddTrack(add);
   headList.appendChild(add);
@@ -3839,7 +3877,7 @@ function layout() {
   cv.width = Math.round(r.width * DPR); cv.height = Math.round(r.height * DPR);
   const total = Math.max(endSec() + barSec() * 8, barSec() * 64, (tl.scrollLeft + W) / UI.pps);
   spacer.style.width = Math.ceil(total * UI.pps) + 'px';
-  spacer.style.height = (RULER + (P.tracks.length + 2) * TH) + 'px';
+  spacer.style.height = (RULER + (P.tracks.length + 2 + (P.master.av ? 1 : 0)) * TH) + 'px';
   UI.dirty = true;
 }
 new ResizeObserver(layout).observe(tl);
@@ -3852,6 +3890,8 @@ const tX = t => t * UI.pps - tl.scrollLeft;
 const xT = x => (x + tl.scrollLeft) / UI.pps;
 const laneY = i => RULER + i * TH - tl.scrollTop;
 const yLane = y => Math.floor((y - RULER + tl.scrollTop) / TH);
+// what owns the automation lane at row i: a track, or the master's lane right under the last track
+const laneOwner = i => i >= 0 && i < P.tracks.length ? P.tracks[i] : i === P.tracks.length && P.master.av ? P.master : null;
 
 function draw() {
   if (headY !== tl.scrollTop) { headY = tl.scrollTop; headList.style.transform = `translateY(${-headY}px)`; }
@@ -3902,6 +3942,7 @@ function draw() {
   });
   // automation lanes (drawn over the clips of tracks whose automation view is open)
   P.tracks.forEach((tr, i) => { if (!tr.av) return; const y = laneY(i); if (y + TH < RULER || y > Hh) return; drawAutoLane(c, tr, y); });
+  if (P.master.av) { const y = laneY(P.tracks.length); if (y + TH >= RULER && y <= Hh) drawAutoLane(c, P.master, y); }
   // the take being recorded
   if (REC.on && P.tracks.includes(REC.tr)) {
     const y = laneY(P.tracks.indexOf(REC.tr)) + 3, xa = tX(REC.from), xb = tX(Math.max(REC.from, curPos()));
@@ -3915,7 +3956,7 @@ function draw() {
     c.fillStyle = '#7aa2ff'; c.fillRect(tX(UI.drop.t) - 1, y, 2, TH);
   }
   // empty lane label
-  const ey = laneY(P.tracks.length);
+  const ey = laneY(P.tracks.length + (P.master.av ? 1 : 0));
   if (!P.tracks.length) {
     // brand-new song: one clear call to action in the middle of the empty arrangement
     const cx = W / 2, cy = RULER + (Hh - RULER) / 2, bw = 300, bh = 92;
@@ -4058,7 +4099,7 @@ tl.addEventListener('dblclick', e => {
   const { x, y } = localXY(e);
   if (y < 18) { const m = markerAt(x); if (m) renameMarker(m); else addMarker(snapT(xT(x))); return; }
   if (y < RULER) return;
-  { const atr = P.tracks[yLane(y)]; if (atr && atr.av) { const p = autoHit(atr, x, y); if (p && !(UI.autoAdded === p && performance.now() - UI.autoAddedAt < 700)) autoDelete(atr, p); return; } }
+  { const atr = laneOwner(yLane(y)); if (atr && atr.av) { const p = autoHit(atr, x, y); if (p && !(UI.autoAdded === p && performance.now() - UI.autoAddedAt < 700)) autoDelete(atr, p); return; } }
   const h = hit(x, y);
   if (!h.tr) { showAddTrack({ x: e.clientX, y: e.clientY }); return; }
   if (h.c && h.c.notes) { isStepTrack(h.tr) ? openSteps(h.tr, h.c) : openRoll(h.tr, h.c); return; }
@@ -4085,7 +4126,7 @@ tl.addEventListener('pointerdown', e => {
   tl.setPointerCapture(e.pointerId);
   if (y < 18) { const m = markerAt(x); if (m) { D = { kind: 'marker', m, x0: x, moved: false }; begin(); } return; }
   if (y < RULER) { D = { kind: 'ruler', x0: x, t0: xT(x), moved: false }; return; }
-  { const atr = P.tracks[yLane(y)]; if (atr && atr.av) { if (autoDown(e, atr, x, y)) { renderHeads(); return; } } }
+  { const atr = laneOwner(yLane(y)); if (atr && atr.av) { if (autoDown(e, atr, x, y)) { renderHeads(); return; } } }
   const h = hit(x, y);
   if (h.c) {
     UI.selTrack = h.tr.id; UI.tab = 'clip';
@@ -4125,7 +4166,7 @@ function marqBox(show, x0, y0, x1, y1) {
 tl.addEventListener('pointermove', e => {
   const { x, y } = localXY(e);
   if (AD) { autoMove(e, x, y); return; }
-  if (!D && y >= RULER) { const atr = P.tracks[yLane(y)]; if (atr && atr.av) { const p = autoHit(atr, x, y); tl.style.cursor = p ? 'grab' : 'crosshair'; if (p !== UI.autoHover) { UI.autoHover = p; UI.dirty = true; } return; } }
+  if (!D && y >= RULER) { const atr = laneOwner(yLane(y)); if (atr && atr.av) { const p = autoHit(atr, x, y); tl.style.cursor = p ? 'grab' : 'crosshair'; if (p !== UI.autoHover) { UI.autoHover = p; UI.dirty = true; } return; } }
   if (UI.autoHover) { UI.autoHover = null; UI.dirty = true; }
   if (!D) { const h = y < RULER ? {} : hit(x, y); tl.style.cursor = y < RULER ? 'pointer' : h.c ? CUR[h.zone] : 'default'; const hv = h.c ? h.c.id : null; if (hv !== UI.hoverClip) { UI.hoverClip = hv; UI.dirty = true; } return; }
   const t = xT(x), free = e.shiftKey || e.ctrlKey || e.metaKey;
@@ -4237,11 +4278,13 @@ function renameMarker(m) {
 tl.addEventListener('contextmenu', e => {
   e.preventDefault(); if (D) return;
   const { x, y } = localXY(e), at = { x: e.clientX, y: e.clientY }, t = snapT(Math.max(0, xT(x)));
-  { const atr = y >= RULER && P.tracks[yLane(y)]; if (atr && atr.av) {
+  { const atr = y >= RULER && laneOwner(yLane(y)); if (atr && atr.av) {
     const p = autoHit(atr, x, y); if (p) { autoDelete(atr, p); return; }
     popMenu(at, [{ items: [
       { l: 'この線を全部消す', dis: !autoPts(atr, atr.av), on: () => { act(() => { delete atr.auto[atr.av]; }, { live: true }); syncGraph(); autoLive(); } },
-      { l: 'オートメーションを閉じる', k: 'A', on: () => toggleAuto(atr) }] }]);
+      { l: 'オートメーションを閉じる', k: atr === P.master ? '' : 'A', on: () => toggleAuto(atr) }] },
+      // the master has no track header with a picker: choose what its lane moves here
+      ...(atr === P.master ? [{ items: autoParams(P.master).map(a => ({ l: (a.key === P.master.av ? '✓ ' : '') + a.name + (autoPts(P.master, a.key) ? ' ∿' : ''), on: () => { act(() => { P.master.av = a.key; }, { live: true }); renderHeads(); renderInsp(); UI.dirty = true; } })) }] : [])]);
     return; } }
   if (y < 18) {
     const m = markerAt(x);
@@ -5017,9 +5060,17 @@ function scheduleMidi(ctx, G, from, to, when, out) {
     }
   }
 }
+// when a preview note (piano roll, keyboard) should sound. On the live engine the page's clock runs LIVE_AHEAD (0.15 s)
+// ahead so the song's notes are never late; a preview only has to beat the ops' trip to the engine, which takes a few ms
+// (a preview that is a little late anyway just starts at once)
+const PREVIEW_AHEAD = 0.035;
+function previewAt(ctx) {
+  if (typeof LiveCtx === 'function' && ctx instanceof LiveCtx && ctx._p0 != null) return Math.max(0, ctx._t0 + (performance.now() - ctx._p0) / 1000 + PREVIEW_AHEAD);
+  return ctx.currentTime + 0.01;
+}
 function previewNote(tr, pitch, vel = 0.8, dur = 0.35) {
   ensureAC(); if (!LG) return; const t = LG.tracks.get(tr.id); if (!t) return;
-  VOICE_BEND = t.bend || null; VOICE_LFO = liveLfo(t); try { playNote(ac, t.inp, tr, pitch, vel, ac.currentTime + 0.01, dur, null); } finally { VOICE_BEND = null; VOICE_LFO = null; }
+  VOICE_BEND = t.bend || null; VOICE_LFO = liveLfo(t); try { playNote(ac, t.inp, tr, pitch, vel, previewAt(ac), dur, null); } finally { VOICE_BEND = null; VOICE_LFO = null; }
 }
 
 /* ============ MIDI tracks: creation and the instrument card ============ */
@@ -8245,6 +8296,18 @@ async function vstRender(tr, c, key) {
   // sample plug-ins (e.g. Virtual Pianist VOGUE) keep loading their samples in the background after opening:
   // the first render can come out silent at the start. If the notes start early but the start is near-silent
   // while the rest sounds, wait and render again (up to 4 times).
+  // the same plug-ins can fall behind streaming from disk while the PC is busy: held notes then die ~0.3 s after they start
+  // (a "release cut"). A render with such cuts is made again once (the next one is almost always clean)
+  if (key != null && (VST.retry.get(key) || 0) < 1) {
+    const cuts = vstVoiceCuts(b, notes);
+    if (cuts.length) {
+      VST.retry.set(key, (VST.retry.get(key) || 0) + 1);
+      console.warn('VST: held notes cut short at', cuts.map(t => t.toFixed(2)).join(', '), 's, rendering again', tr.inst.p.name);
+      await new Promise(res => setTimeout(res, 1500));
+      const b2 = await vstRender(tr, c, null);
+      if (b2 && b2 !== 'empty' && vstVoiceCuts(b2, notes).length < cuts.length) { VST.retry.delete(key); return b2; }
+    }
+  }
   if (key != null && vstHeadSilent(b, notes) && (VST.retry.get(key) || 0) < 4) {
     VST.retry.set(key, (VST.retry.get(key) || 0) + 1);
     console.warn('VST: start of the clip came out silent, rendering again', tr.inst.p.name);
@@ -8253,6 +8316,29 @@ async function vstRender(tr, c, key) {
   }
   if (key != null) VST.retry.delete(key);
   return b;
+}
+// held notes whose sound breaks off suddenly while they are still held: [t, d] in seconds from the buffer's start.
+// Looks at a 10 ms level envelope: a note counts as cut when, between 0.15 s after its start and its end (at most 1.5 s in),
+// the level falls 40 dB below its attack within 60 ms. Natural decays (piano, plucks) fall far slower than that.
+function vstVoiceCuts(b, notes) {
+  const sr = b.sampleRate, F = Math.max(1, Math.round(sr * 0.01)), nF = Math.floor(b.length / F); if (nF < 4) return [];
+  const env = new Float32Array(nF), chs = []; for (let ch = 0; ch < b.numberOfChannels; ch++) chs.push(b.getChannelData(ch));
+  for (let f = 0; f < nF; f++) { let s = 0; const a = f * F; for (const d of chs) for (let i = a; i < a + F; i++) s += d[i] * d[i]; env[f] = Math.sqrt(s / (F * chs.length)); }
+  const fr = t => Math.floor(t / 0.01), at = f => f >= 0 && f < nF ? env[f] : 0, out = [];
+  for (const [t, d] of notes) {
+    if (d < 0.45) continue;
+    let atk = 0; for (let f = fr(t + 0.02); f <= fr(t + 0.15); f++) atk = Math.max(atk, at(f));
+    if (atk < 0.003) continue; // too quiet to judge (-50 dBFS)
+    const lo = fr(t + 0.15), hi = Math.min(fr(t + Math.min(d, 1.5)) - 2, nF - 1), floor = atk * 0.01;
+    for (let f = lo; f <= hi; f++) {
+      if (at(f) >= floor) continue;
+      let pre = 0; for (let g = f - 6; g < f; g++) pre = Math.max(pre, at(g));
+      // a later note that starts right here would hide nothing: the level only falls when every voice stops
+      if (pre > at(f) * 10 && !out.some(x => Math.abs(x - t) < 0.02)) out.push(t);
+      break;
+    }
+  }
+  return out;
 }
 function vstHeadSilent(b, notes) {
   const t0 = Math.min(...notes.map(n => n[0])); if (t0 > 1) return false;
@@ -8320,7 +8406,7 @@ function vstLiveNote(ctx, out, tr, pitch, vel, t0, dur, list) {
     const r = await vstCall({ op: 'render', id: tr.id + '', sr: DEC_SR, bpm: P.bpm, notes: [[0, len, pitch, vel]], secs: len + Math.min(2, tr.inst.p.tail ?? 2) }); if (!r.ok) return;
     decodeCtx = decodeCtx || new OfflineAudioContext(2, DEC_SR, DEC_SR);
     const b = await decodeCtx.decodeAudioData(r.wav.buffer.slice(r.wav.byteOffset, r.wav.byteOffset + r.wav.byteLength));
-    const src = ctx.createBufferSource(), g = gn(ctx, db2g(tr.inst.p.vol || 0)); src.buffer = b; chain(src, g, out); src.start(Math.max(ctx.currentTime, 0)); if (list) track(list, src);
+    const src = ctx.createBufferSource(), g = gn(ctx, db2g(tr.inst.p.vol || 0)); src.buffer = b; chain(src, g, out); src.start(Math.max(typeof previewAt === 'function' && !list ? previewAt(ctx) : ctx.currentTime, 0)); if (list) track(list, src);
   })();
 }
 { const _pn = playNote; playNote = function (ctx, out, tr, pitch, vel, t0, dur, list) { if (isVst(tr)) return vstLiveNote(ctx, out, tr, pitch, vel, t0, dur, list); return _pn(ctx, out, tr, pitch, vel, t0, dur, list); }; }
@@ -10649,11 +10735,50 @@ function frzState(tr) { // 'off' | 'ok' | 'stale' | 'busy'
   const f = FRZ.get(tr.id); return f && f.sig === frzSig(tr) ? 'ok' : 'stale';
 }
 function frzStandIn(tr, f) {
-  const id = 'frz:' + tr.id;
-  if (!SRC.has(id) || SRC.get(id).buf !== f.buf) SRC.set(id, { id, name: tr.name + '（フリーズ）', bytes: null, buf: f.buf, rev: null, peaks: null });
   const auto = {}; if (tr.auto) { if (tr.auto.vol) auto.vol = tr.auto.vol; if (tr.auto.pan) auto.pan = tr.auto.pan; }
-  return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto,
-    clips: [{ id, src: id, name: tr.name, start: f.from, offset: 0, len: f.len, gain: 0, fi: 0, fo: 0, rev: false }] };
+  const clip = (id, buf, start, len) => {
+    if (!SRC.has(id) || SRC.get(id).buf !== buf) SRC.set(id, { id, name: tr.name + '（フリーズ）', bytes: null, buf, rev: null, peaks: null });
+    return { id, src: id, name: tr.name, start, offset: 0, len, gain: 0, fi: 0, fo: 0, rev: false };
+  };
+  // a freeze with long stretches of exact silence is kept as the pieces that sound (frzSplit): one clip per piece,
+  // each starting on the very sample frame it had in the whole render
+  const clips = f.segs ? f.segs.map((s, i) => clip('frz:' + tr.id + ':' + i, s.buf, f.from + s.a / s.buf.sampleRate, Math.min(s.buf.length, f.len * s.buf.sampleRate - s.a) / s.buf.sampleRate)).filter(c => c.len > 0)
+    : [clip('frz:' + tr.id, f.buf, f.from, f.len)];
+  return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto, clips };
+}
+// the buffers a freeze plays from
+const frzBufs = f => !f ? [] : f.segs ? f.segs.map(s => s.buf) : f.buf ? [f.buf] : [];
+function frzDropSrc(id) { for (const k of [...SRC.keys()]) if (k === 'frz:' + id || k.startsWith('frz:' + id + ':')) SRC.delete(k); }
+// Memory: a freeze is float32 for its whole length, silence included (a part that plays in the drop only is mostly zeros).
+// Stretches of at least FRZ_GAP seconds where every channel is exactly 0 are left out: the freeze becomes the pieces that
+// sound, each with FRZ_PAD zero frames kept on both sides, so a piece's first and last samples (and the interpolation of a
+// start between two sample frames) see the same zeros as before. Only exact zeros are dropped: the sound does not change.
+const FRZ_GAP = 1.0, FRZ_PAD = 8;
+function frzSplit(buf, len) {
+  const sr = buf.sampleRate, n = Math.min(buf.length, Math.ceil(len * sr) + FRZ_PAD), gap = Math.round(FRZ_GAP * sr), chs = [];
+  for (let c = 0; c < buf.numberOfChannels; c++) chs.push(buf.getChannelData(c));
+  const cuts = []; let z0 = -1;
+  for (let i = 0; i <= n; i++) {
+    let zero = i < n; if (zero) for (const d of chs) if (d[i] !== 0) { zero = false; break; }
+    if (zero) { if (z0 < 0) z0 = i; continue; }
+    if (z0 >= 0) { const a = z0 === 0 ? 0 : z0 + FRZ_PAD, b = i === n ? n : i - FRZ_PAD; if (b - a >= gap) cuts.push([a, b]); z0 = -1; }
+  }
+  if (!cuts.length) return null;
+  const segs = []; let at = 0;
+  for (const [a, b] of cuts) { if (a > at) segs.push([at, a]); at = b; }
+  if (at < n) segs.push([at, n]);
+  return segs;
+}
+function frzInstall(id, f, kept) {
+  const segs = frzSplit(f.buf, f.len);
+  if (segs) {
+    const full = f.buf, ch = full.numberOfChannels;
+    f.segs = segs.map(([a, b]) => { const s = new AudioBuffer({ numberOfChannels: ch, length: b - a, sampleRate: full.sampleRate }); for (let c = 0; c < ch; c++) s.copyToChannel(full.getChannelData(c).subarray(a, b), c); return { a, buf: s }; });
+    f.buf = null;
+    for (const s of f.segs) frzMark(s.buf, id, kept, s.a);
+  } else frzMark(f.buf, id, kept);
+  FRZ.set(id, f); frzDropSrc(id);
+  if (typeof nl2Preload === 'function') for (const b of frzBufs(f)) nl2Preload(b);
 }
 // the track list the engine should use right now (null = use P.tracks as it is). `only` is set only for the freeze
 // render's own graph (recognised by its toMaster set), so an export or meter running meanwhile still hears the whole song
@@ -10702,12 +10827,23 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     const key = new Set([tr.id]); FRZ_VIEWS.set(key, view);
     try {
       buf = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
+      // sample-streaming plug-ins (Virtual Pianist VOGUE) can cut held notes short when the PC was busy while rendering:
+      // check the freeze itself, and make it again (with fresh plug-in renders) while that finds fewer cuts
+      const vn = frzVstNotes(tr, from);
+      if (vn) for (let k = 0, cuts = vstVoiceCuts(buf, vn); cuts.length && k < 2; k++) {
+        console.warn('freeze: held notes cut short at', cuts.map(t => (from + t).toFixed(2)).join(', '), 's, rendering again', tr.name);
+        for (const c of tr.clips) if (c.notes) { const vk = vstKey(tr, c); VST.bufs.delete(vk); VST.retry.set(vk, 1); }
+        await new Promise(res => setTimeout(res, 2000));
+        const b2 = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
+        const c2 = vstVoiceCuts(b2, vn); if (c2.length >= cuts.length) break;
+        buf = b2; cuts = c2; if (!quiet) toast(`「${tr.name}」の音切れを見つけたので、フリーズを作り直しました`, 4000);
+      }
     } finally { FRZ_VIEWS.delete(key); }
     let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
     const kept = frzKeep(tr.id, { buf, from, len, sig }); // (copies the samples before anything can let go of them)
-    frzMark(buf, tr.id, kept); FRZ.set(tr.id, { buf, from, len, sig }); if (typeof nl2Preload === 'function') nl2Preload(buf);
+    frzInstall(tr.id, { buf, from, len, sig }, kept);
     return true;
   })();
   FRZ_JOB.set(tr.id, job);
@@ -10719,16 +10855,22 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     if (!quiet) toast(`「${tr.name}」をフリーズしました。音はそのままで、再生の重さがほぼゼロになります。編集したら右クリック →「フリーズし直す」`, 5000);
   }
 }
+// a VST instrument track's notes as [t, d] from the freeze's start (null for other tracks)
+function frzVstNotes(tr, from) {
+  if (!(tr.type === 'midi' && tr.inst && tr.inst.type === 'vst' && typeof vstNotes === 'function' && typeof vstVoiceCuts === 'function')) return null;
+  const out = []; for (const c of tr.clips) if (c.notes && !c.mute) for (const n of vstNotes(tr, c)) out.push([c.start + n[0] - from, n[1]]);
+  return out.length ? out : null;
+}
 // the frozen audio is kept on this PC (planar float32, exactly as rendered) so a restart does not render it all again
 // the page may let go of a freeze's samples once the live engine has them (natlive2.js nl2Release), but only after they are
 // safely in storage: _gdReload reads them back from there
-function frzMark(b, id, kept) {
-  b._gdReload = async () => { if (kept) await kept; const v = await idbGet('frz:' + id); if (!v || !v.ch) throw new Error('freeze not in storage'); return v.ch; };
+function frzMark(b, id, kept, a = 0) {
+  b._gdReload = async () => { if (kept) await kept; const v = await idbGet('frz:' + id); if (!v || !v.ch) throw new Error('freeze not in storage'); return a || b.length !== v.ch[0].length ? v.ch.map(d => d.subarray(a, a + b.length)) : v.ch; };
   if (kept) { const r = b._gdReload; b._gdReload = null; kept.then(ok => { if (ok) { b._gdReload = r; if (typeof NL2 !== 'undefined' && NL2.ctx && NL2.ctx._bw && NL2.ctx._bw.has(b) && !NL2.ctx._pre.size && typeof nl2Release === 'function') nl2Release(b); } }); }
 }
 // a stand-in whose samples the page let go of plays only on the live engine (which has them); any other graph (a bounce,
 // a meter, the old engine) plays the track itself
-const frzUsable = (ctx, f) => !(f && f.buf && f.buf._gdGone) || !ctx || (typeof LiveCtx === 'function' && ctx instanceof LiveCtx);
+const frzUsable = (ctx, f) => !frzBufs(f).some(b => b._gdGone) || !ctx || (typeof LiveCtx === 'function' && ctx instanceof LiveCtx);
 async function frzKeep(id, f) {
   try { const b = f.buf, ch = []; for (let c = 0; c < b.numberOfChannels; c++) ch.push(b.getChannelData(c).slice());
     await idbPut('frz:' + id, { sig: f.sig, from: f.from, len: f.len, sr: b.sampleRate, ch }); return true; } catch (e) { console.warn('freeze keep', e); return false; }
@@ -10736,11 +10878,11 @@ async function frzKeep(id, f) {
 async function frzLoad(t) {
   try { const v = await idbGet('frz:' + t.id); if (!v || v.sig !== frzSig(t) || !v.ch || !v.ch.length || (typeof ac !== 'undefined' && ac && v.sr !== ac.sampleRate)) return false;
     const b = new AudioBuffer({ numberOfChannels: v.ch.length, length: v.ch[0].length, sampleRate: v.sr }); v.ch.forEach((d, c) => b.copyToChannel(d, c));
-    frzMark(b, t.id, null); FRZ.set(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig }); if (typeof nl2Preload === 'function') nl2Preload(b); return true; } catch (e) { console.warn('freeze load', e); return false; }
+    frzInstall(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig }, null); return true; } catch (e) { console.warn('freeze load', e); return false; }
 }
 function unfreezeTrack(tr) {
   idbDo('readwrite', st => st.delete('frz:' + tr.id));
-  FRZ.delete(tr.id); SRC.delete('frz:' + tr.id);
+  FRZ.delete(tr.id); frzDropSrc(tr.id);
   act(() => { delete tr.frz; }, { live: true });
   toast(`「${tr.name}」のフリーズを解除しました`);
 }
@@ -10962,7 +11104,7 @@ async function enterFocus(tr) {
   const run = ++FOCUS_RUN;
   if (P.focus && P.focus !== tr.id) leaveFocus({ quiet: true });
   act(() => { P.focus = tr.id; if (tr.frz) { delete tr.frz; delete tr.frzF; } }, { live: true });
-  FRZ.delete(tr.id); SRC.delete('frz:' + tr.id);
+  FRZ.delete(tr.id); frzDropSrc(tr.id);
   // an audio track with no effects already plays straight from memory: freezing it saves nothing and a long one takes ages
   const light = t => t.type === 'audio' && !t.fx.some(f => f.on !== false);
   const todo = P.tracks.filter(t => t !== tr && (t.type === 'midi' || t.type === 'audio') && !light(t) && t.clips.some(c => !c.mute) && !t.mute && frzState(t) !== 'ok');
@@ -10984,7 +11126,7 @@ function leaveFocus({ quiet = false } = {}) {
   const tr = focusTrack();
   const back = P.tracks.filter(t => t.frzF);
   act(() => { delete P.focus; for (const t of back) { delete t.frz; delete t.frzF; } }, { live: true });
-  for (const t of back) { FRZ.delete(t.id); SRC.delete('frz:' + t.id); }
+  for (const t of back) { FRZ.delete(t.id); frzDropSrc(t.id); }
   focusBar();
   if (!quiet) toast(`集中モードを終えました${back.length ? `（フリーズした${back.length}本を元に戻しました）` : ''}`, 3500);
 }
@@ -11022,7 +11164,7 @@ const AF = { on: (() => { try { return localStorage.getItem('gdaw:autofrz') === 
 const AF_IDLE = 2500, AF_MIN = 0.015, AF_BUDGET = 700e6; // ms of quiet before working, load worth freezing, bytes of frozen audio
 FRZ_LIVE_KEYS.add('frzA');
 { const _end = end; end = function (o) { AF.lastEdit = performance.now(); return _end.apply(this, arguments); }; }
-function afBytes() { let n = 0; for (const f of FRZ.values()) if (f.buf) n += f.buf.length * f.buf.numberOfChannels * 4; return n; }
+function afBytes() { let n = 0; for (const f of FRZ.values()) for (const b of frzBufs(f)) n += b.length * b.numberOfChannels * 4; return n; }
 // in use right now: a plug-in window is open (its knobs change the sound without changing the song), recording, focus
 function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
 function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
@@ -11058,11 +11200,11 @@ setInterval(() => { afStep().catch(e => console.warn('auto-freeze', e)); }, 1500
 // opening its plug-in window (or recording on it): it plays live right away. Editing it does that by itself (the freeze goes stale)
 setInterval(() => {
   if (!AF.on) return;
-  for (const t of P.tracks) if (t.frzA && afActive(t)) { delete t.frzA; FRZ.delete(t.id); SRC.delete('frz:' + t.id); delete t.frz; syncGraph(); renderHeads(); UI.dirty = true; }
+  for (const t of P.tracks) if (t.frzA && afActive(t)) { delete t.frzA; FRZ.delete(t.id); frzDropSrc(t.id); delete t.frz; syncGraph(); renderHeads(); UI.dirty = true; }
 }, 300);
 function setAutoFreeze(on) {
   AF.on = !!on; try { localStorage.setItem('gdaw:autofrz', on ? '1' : '0'); } catch (e) {}
-  if (!on) { for (const t of P.tracks) if (t.frzA) { delete t.frzA; delete t.frz; FRZ.delete(t.id); SRC.delete('frz:' + t.id); } syncGraph(); renderHeads(); }
+  if (!on) { for (const t of P.tracks) if (t.frzA) { delete t.frzA; delete t.frz; FRZ.delete(t.id); frzDropSrc(t.id); } syncGraph(); renderHeads(); }
   afBar();
   toast(on ? '自動フリーズ：オン。止まっている間に、触っていない重いトラックを裏で固めます（音は同じ）。いじったトラックはすぐ元に戻ります' : '自動フリーズ：オフ（自動で固めたトラックを元に戻しました）', 5000);
 }
@@ -12210,7 +12352,7 @@ function nl2Ctx() {
 async function nl2Go(c, send) {
   const lv = await send('live', [c.sampleRate]); if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; return; }
   c._go();
-  try { for (const f of FRZ.values()) if (f && f.buf) c.preload(f.buf); } catch (e) {}
+  try { for (const f of FRZ.values()) for (const b of frzBufs(f)) c.preload(b); } catch (e) {}
   const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
   poll();
 }
@@ -12337,6 +12479,121 @@ NATWA.cmp = async function ({ from = 0, to = null, sr = null, tail = 3, keep = f
     return res;
   } finally { FRZ_BYPASS = false; if (wasRunning) { try { await ac.resume(); } catch (e) {} } }
 };
+
+/* ============ "still loading" pill: right after a song opens, show what is still being prepared ============
+   Frozen tracks come back from this PC's storage (or are rendered again), VST tracks are rendered, sample libraries load
+   and the live engine receives the big buffers. Playing before that is done can come out with parts missing, and nothing
+   on screen said so. The pill sits next to the time display until everything is ready once, then goes away. */
+const LOADW = { on: false, t0: 0, el: null, timer: null, warned: false, okAt: 0 };
+function loadwParts() {
+  const out = [];
+  const frz = P.tracks.filter(t => t.frz && t.clips.some(c => !c.mute));
+  if (frz.length && typeof FRZ !== 'undefined') { const ok = frz.filter(t => FRZ.has(t.id)).length; if (ok < frz.length) out.push(`フリーズ ${ok}/${frz.length}`); }
+  if (typeof vstOk === 'function' && vstOk() && typeof vstMissing === 'function') {
+    const n = vstMissing().filter(m => !(typeof frzState === 'function' && frzState(m.tr) === 'ok')).length + VST.pending.size;
+    if (n) out.push(`VST ${n}`);
+  }
+  if (typeof LIB !== 'undefined') {
+    const f = [...LIB.fonts.values()].filter(x => x.state === 'loading').length + (LIB.pianoState === 'loading' ? 1 : 0);
+    if (f) out.push(`音源 ${f}`);
+  }
+  if (typeof NL2 !== 'undefined' && NL2.ctx && NL2.ctx._pre && NL2.ctx._pre.size) out.push(`エンジンへ ${NL2.ctx._pre.size}`);
+  return out;
+}
+function loadwTick() {
+  if (!LOADW.on) return;
+  if (!LOADW.el) {
+    const lcd = document.querySelector('#bar .lcd'); if (!lcd) return;
+    LOADW.el = el('div', 'loadw', '<i></i><span></span>'); lcd.after(LOADW.el);
+  }
+  const parts = loadwParts(), e = LOADW.el, s = e.querySelector('span');
+  if (parts.length) {
+    LOADW.okAt = 0; e.classList.remove('ok'); e.hidden = false;
+    s.textContent = '読み込み中… ' + parts.join('・');
+    e.title = 'この曲の音をまだ準備しています。終わる前に再生すると、一部の音が欠けることがあります';
+  } else if (performance.now() - LOADW.t0 < 2500) { e.hidden = true; } // a song with nothing to prepare: say nothing
+  else {
+    if (!LOADW.okAt) { LOADW.okAt = performance.now(); e.classList.add('ok'); s.textContent = '準備できました'; e.title = ''; e.hidden = false; }
+    else if (performance.now() - LOADW.okAt > 2500) { e.hidden = true; LOADW.on = false; clearInterval(LOADW.timer); LOADW.timer = null; }
+  }
+}
+function loadwStart() {
+  Object.assign(LOADW, { on: true, t0: performance.now(), warned: false, okAt: 0 });
+  if (!LOADW.timer) LOADW.timer = setInterval(loadwTick, 500);
+}
+{ const _al = afterLoad; afterLoad = function (keepSel) { const r = _al.apply(this, arguments); if (!keepSel) loadwStart(); return r; }; }
+// pressing play while it is still loading: say once why the first seconds may come out with parts missing
+{ const _pl = play; play = function () {
+  if (LOADW.on && !LOADW.warned && loadwParts().length) { LOADW.warned = true; toast('まだ曲の読み込み中です。終わるまでは一部の音が欠けることがあります（上の「読み込み中」が消えたらOK）', 4500); }
+  return _pl.apply(this, arguments);
+}; }
+
+/* ============ silent-track guard: a MIDI track whose new notes make no sound at all gets its sound rebuilt ============
+   Seen on ui's PC: while editing in the piano roll, one track went silent (stop/play did not help; re-freezing did).
+   While playing, a MIDI track counts as stuck when at least two of its notes started (each heard for 0.5 s) and its meter
+   stayed below -70 dBFS the whole time, with nothing that should keep it quiet (mute, solo elsewhere, a fader or
+   volume automation far down, a gate/ducker/sidechain, a VST render still being made). Then:
+   1st time: the live graph is rebuilt (and sample libraries checked); 2nd time within a minute: a frozen track is frozen
+   again, any other track gets a note saying so. Each case is logged in GD_SILENT for the device to read. */
+const SG = { on: true, st: new Map(), timer: null };
+const GD_SILENT = [];
+const SG_QUIET_FX = new Set(['gate', 'tgate', 'ducker', 'sidechain', 'bduck']);
+function sgNotesAt(tr, a, b) { // note onsets in song time [a, b)
+  const out = [];
+  for (const c of tr.clips) {
+    if (c.mute || !c.notes || c.start > b || c.start + c.len < a) continue;
+    const bs = cbs(c);
+    for (const n of clipNotes(tr, c)) { const t = c.start + n.t * bs - c.offset; if (t >= a && t < b && t >= c.start - 1e-6 && t < c.start + c.len) out.push(t); }
+  }
+  return out;
+}
+function sgEligible(tr, pos) {
+  if (tr.type !== 'midi' || !tr.inst || tr.mute || trackGain(tr) <= 0) return false;
+  if (tr.vol < -40) return false;
+  const va = autoPts(tr, 'vol'); if (va && autoAt(va, pos) < -40) return false;
+  if (tr.fx.some(f => f.on && SG_QUIET_FX.has(f.type))) return false;
+  if (tr.inst.type === 'vst') {
+    if (typeof rtOn === 'function' && rtOn(tr)) return true;
+    if (typeof vstMissing === 'function' && vstMissing().some(m => m.tr === tr)) return false;
+    if (typeof VST !== 'undefined' && [...VST.pending].some(k => k.endsWith(':' + tr.id))) return false;
+  }
+  return true;
+}
+function sgTick() {
+  if (!SG.on || !T.playing || !LG || typeof MT === 'undefined' || !MT.an) { SG.st.clear(); return; }
+  const pos = curPos(), now = performance.now();
+  // the meters are read in the frame loop: a hidden or minimized window stops it, and stale levels must not count as silence
+  if (!SG.mAt || now - SG.mAt > 300) { for (const s of SG.st.values()) s.from = null; return; }
+  for (const tr of P.tracks) {
+    const m = MT.an.get(tr.id); let s = SG.st.get(tr.id);
+    if (!m || !sgEligible(tr, pos)) { if (s) s.from = null; continue; }
+    if (!s) { s = { from: null, fixes: [] }; SG.st.set(tr.id, s); }
+    if (peakOf(m.an, m.buf) >= 3e-4) { s.from = null; continue; } // sounding (-70 dBFS: a playing note is far louder, a broken one leaves only leaks)
+    if (s.from == null || pos < s.from) { s.from = pos; continue; }
+    // notes that started inside the silent stretch and have been "heard" for 0.4 s
+    const n = sgNotesAt(tr, s.from + 0.05, pos - 0.5).length;
+    if (n < 2) continue;
+    s.from = null; sgFix(tr, s, now, pos);
+  }
+}
+function sgFix(tr, s, now, pos) {
+  s.fixes = s.fixes.filter(t => now - t < 60000);
+  if (s.fixes.length >= 2) return; // already tried twice this minute: leave it to ui
+  const info = { t: new Date().toISOString(), track: tr.name, id: tr.id, pos: +pos.toFixed(2), frz: typeof frzState === 'function' ? frzState(tr) : '', job: typeof FRZ_JOB !== 'undefined' && FRZ_JOB.has(tr.id), af: !!tr.frzA, inst: tr.inst.type + ':' + (tr.inst.p && (tr.inst.p.lib || tr.inst.p.preset || tr.inst.p.name) || ''), step: s.fixes.length + 1 };
+  try { if (typeof NL2 !== 'undefined' && NL2.ctx && typeof NL2.stat === 'function') info.nl2 = NL2.stat(); } catch (e) {}
+  GD_SILENT.push(info); if (GD_SILENT.length > 50) GD_SILENT.shift();
+  console.warn('silent track', info);
+  s.fixes.push(now);
+  if (s.fixes.length === 1) {
+    toast(`「${tr.name}」の音が出ていなかったので、つなぎ直しました`, 4000);
+    (async () => { try { if (typeof ensureLibs === 'function') await ensureLibs(); } catch (e) {} rebuildLive(); })();
+  } else if (typeof frzState === 'function' && tr.frz && frzState(tr) !== 'busy') {
+    toast(`「${tr.name}」がまだ鳴らないので、フリーズを作り直します`, 4000);
+    FRZ.delete(tr.id); frzDropSrc(tr.id); syncGraph(); freezeTrack(tr, { quiet: true }).then(() => { syncGraph(); renderHeads(); });
+  } else toast(`「${tr.name}」の音が出ていないみたいです。いったん停止して、トラックの右クリック → 楽器を選び直すと戻ることがあります`, 6000);
+}
+{ const _mt = meters; meters = function (now) { SG.mAt = performance.now(); return _mt.apply(this, arguments); }; }
+SG.timer = setInterval(sgTick, 250);
 
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
@@ -12573,6 +12830,16 @@ function renderMasterPane() {
   const c = el('div', 'card mcard'), hd = el('header', '', '<span class="nm">マスター</span>'); c.appendChild(hd);
   const top = el('div', 'mtop'), body = el('div', 'knobs'); top.appendChild(body); c.appendChild(top);
   body.appendChild(knob({ k: 'mv', l: '音量', min: -24, max: 6, def: 0, u: 'dB' }, P.master.vol, v => { begin(); P.master.vol = v; syncGraph(); }, () => end({ live: true }), 'mv'));
+  { // master automation: its lane opens under the last track (volume, or any knob of the master effects)
+    const w = el('div', 'mauto'), b = el('button', 'btn' + (P.master.av ? ' on' : ''), (P.master.av ? '∿ オートメーションを閉じる' : '∿ オートメーション') + (hasAuto(P.master) ? ' ●' : ''));
+    b.title = '曲の途中でマスターの音量やエフェクトを動かす（線はいちばん下のトラックの下に出ます）';
+    b.onclick = () => toggleAuto(P.master); w.appendChild(b);
+    if (P.master.av) {
+      const s = el('select', 'avs'); for (const a of autoParams(P.master)) { const o = document.createElement('option'); o.value = a.key; o.textContent = a.name + (autoPts(P.master, a.key) ? ' ∿' : ''); s.appendChild(o); }
+      s.value = P.master.av; s.onchange = () => { act(() => { P.master.av = s.value; }, { live: true }); s.blur(); renderHeads(); UI.dirty = true; }; w.appendChild(s);
+    }
+    top.appendChild(w);
+  }
   const lu = el('div', 'lufs', '<div><b id="luS">-∞</b><span>LUFS 短期(3秒)</span></div><div><b id="luM">-∞</b><span>LUFS 瞬間</span></div>');
   lu.title = 'YouTubeの目安は −14 LUFS。書き出し時に曲全体の値も出ます'; top.appendChild(lu);
   // one-click mastering (BandLab's Mastering): replaces the master chain; Ctrl+Z restores the old one
