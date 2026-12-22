@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612201230">
+<meta name="gd-build" content="202612221230">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -967,6 +967,35 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 .loadw.ok{background:rgba(110,220,150,.14);color:var(--ok)}
 .loadw.ok i{animation:none}
 @keyframes loadwP{from{opacity:.25}to{opacity:1}}
+
+/* ---- song map, follow button, roll state, save mark (ux.js) ---- */
+:root{--ink-3:#8d8d97}
+#mini{position:relative;height:28px;box-sizing:content-box;flex:none;background:var(--bg0);border-bottom:1px solid var(--line);cursor:pointer;overflow:hidden;touch-action:none}
+#mini canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+#mini i{position:absolute;left:0;top:0;pointer-events:none}
+#mini .mv{border-radius:3px;background:rgba(255,255,255,.28);box-shadow:inset 0 0 0 1.5px #fff}
+#mini .mp{width:2px;height:100%;background:#ffa564}
+#followBtn{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:3;box-shadow:0 6px 20px rgba(0,0,0,.5)}
+#rbar .rstate{background:rgba(255,165,100,.16);color:var(--warm);font-weight:700}
+#rbar .rstate:hover{background:rgba(255,165,100,.28)}
+#saveBtn{position:relative}
+#saveBtn.need::after{content:"";position:absolute;right:4px;top:4px;width:7px;height:7px;border-radius:50%;background:var(--warm)}
+#pname.unsaved+#fileBtn::before{content:none}
+.th input.nm{text-overflow:ellipsis}
+/* dialogs are opaque: text of the page behind used to show through the export settings */
+.modal .card.glass{background:var(--bg1)}
+.modal .note .warn{color:var(--warm);margin:8px 0 0;padding-left:18px}
+/* the loading pill hangs under the transport instead of pushing its buttons sideways */
+#bar .bc{position:relative}
+#bar .loadw{position:absolute;left:50%;top:calc(100% + 12px);transform:translateX(-50%);z-index:5;background:#33281c;pointer-events:auto}
+#bar .loadw.ok{background:#1c3226}
+#bar .loadw[hidden]{display:none}
+#rbar #rMode{max-width:112px}
+#rbar .rnav b{max-width:180px}
+.clipbar .mprev{height:calc(100% - 92px)}
+@media (max-width:1560px){#rState:not([hidden])~#rChord{display:none}}
+/* narrow windows: the piano roll's buttons take a second row instead of hiding behind the close button */
+@media (max-width:1180px){#rbar{flex-wrap:wrap;overflow:visible;gap:6px 8px;padding:6px 48px 6px 12px;position:relative}#rbar #rClose{position:absolute;right:10px;top:6px;box-shadow:none;background:var(--glass-strong)}#rbar>.spacer{display:none}}
 </style>
 </head>
 <body>
@@ -1527,16 +1556,39 @@ const clipDur = c => c.notes || c.text != null ? 1e6 : srcDur(c.src) * (c.st || 
 /* ============ history (undo/redo) ============ */
 const H = { u: [], r: [], pend: null };
 const snapshot = () => JSON.stringify(P);
-function begin() { if (H.pend == null) H.pend = snapshot(); }
+// Undo steps share what did not change. One step used to be the whole song as one string: with a few Vital tracks (each
+// carries ~550k characters of plug-in state) that is several MB, and up to 300 of them were kept, so an hour of editing
+// could take over a gigabyte. A step is now { h: the song without its tracks, t: [one entry per track] }, an entry is
+// { j: JSON, s: [long strings taken out of it] }, and an entry equal to the previous step's is the same object.
+let hLast = null;
+function hPack(o) { // JSON of o with the long strings in instrument/effect settings kept beside it
+  const s = [], put = [], take = p => { if (p) for (const k in p) if (typeof p[k] === 'string' && p[k].length > 2000) { put.push([p, k, p[k]]); s.push(p[k]); p[k] = '\u0001' + (s.length - 1); } };
+  try { if (o.inst) take(o.inst.p); for (const f of o.fx || (o.master && o.master.fx) || []) take(f.p); return { j: JSON.stringify(o), s }; }
+  finally { for (const [p, k, v] of put) p[k] = v; }
+}
+function hUnpack(e) {
+  const o = JSON.parse(e.j), back = p => { if (p) for (const k in p) if (typeof p[k] === 'string' && p[k][0] === '\u0001') p[k] = e.s[+p[k].slice(1)]; };
+  if (e.s.length) { if (o.inst) back(o.inst.p); for (const f of o.fx || (o.master && o.master.fx) || []) back(f.p); }
+  return o;
+}
+const hEq = (a, b) => a === b || (a.j === b.j && a.s.length === b.s.length && a.s.every((x, i) => x === b.s[i]));
+function histSnap() {
+  const L = hLast, h = hPack({ ...P, tracks: 0 }), at = new Map(L ? L.t.map((e, i) => [L.id[i], e]) : []);
+  const id = P.tracks.map(t => t.id), t = P.tracks.map(tr => { const e = hPack(tr), o = at.get(tr.id); return o && hEq(o, e) ? o : e; });
+  return hLast = { h: L && hEq(L.h, h) ? L.h : h, t, id };
+}
+const histSame = (a, b) => !!(a && b && a.t && b.t) && hEq(a.h, b.h) && a.t.length === b.t.length && a.t.every((e, i) => hEq(e, b.t[i]));
+function histSong(s) { const p = hUnpack(s.h); p.tracks = s.t.map(hUnpack); return p; }
+function begin() { if (H.pend == null) H.pend = histSnap(); }
 function end(opts = {}) {
   if (H.pend == null) return;
-  const s = snapshot();
-  if (s !== H.pend) { H.u.push(H.pend); if (H.u.length > 300) H.u.shift(); H.r.length = 0; changed(opts); }
+  const s = histSnap();
+  if (!histSame(s, H.pend)) { H.u.push(H.pend); if (H.u.length > 300) H.u.shift(); H.r.length = 0; changed(opts); }
   H.pend = null; updUndo();
 }
 function act(fn, opts) { begin(); fn(); end(opts); }
-function undo() { end(); if (!H.u.length) return; H.r.push(snapshot()); P = JSON.parse(H.u.pop()); afterLoad(true); toast('元に戻しました'); }
-function redo() { end(); if (!H.r.length) return; H.u.push(snapshot()); P = JSON.parse(H.r.pop()); afterLoad(true); toast('やり直しました'); }
+function undo() { end(); if (!H.u.length) return; H.r.push(histSnap()); P = histSong(H.u.pop()); afterLoad(true); toast('元に戻しました'); }
+function redo() { end(); if (!H.r.length) return; H.u.push(histSnap()); P = histSong(H.r.pop()); afterLoad(true); toast('やり直しました'); }
 function updUndo() { $('#undoBtn').disabled = !H.u.length; $('#redoBtn').disabled = !H.r.length; }
 function changed(opts = {}) {
   for (const t of P.tracks) autoClean(t); autoClean(P.master);
@@ -2952,8 +3004,8 @@ async function saveProject(ask) {
   download(blob, name + '.gdaw'); markSaved(); toast('保存しました: ' + name + '.gdaw'); return true;
 }
 /* saved / unsaved: the title shows ● while there are changes since the last save */
-function markSaved(why = '保存') { UI.savedSnap = snapshot(); updTitle(); if (why && P.tracks.length && typeof histAdd === 'function') histAdd(why); }
-function isUnsaved() { return UI.savedSnap != null ? snapshot() !== UI.savedSnap : P.tracks.length > 0; }
+function markSaved(why = '保存') { UI.savedSnap = histSnap(); updTitle(); if (why && P.tracks.length && typeof histAdd === 'function') histAdd(why); }
+function isUnsaved() { return UI.savedSnap != null ? !histSame(histSnap(), UI.savedSnap) : P.tracks.length > 0; }
 let titleT = 0;
 function updTitle() {
   const u = isUnsaved(); document.title = (u ? '● ' : '') + (P.name || '無題の曲') + ' — UIDAW';
@@ -3005,16 +3057,19 @@ async function idbClear() {
 }
 /* backup history: a copy of the song every few minutes while you work, plus one before each restore */
 const HIST_MAX = 40, HIST_EVERY = 3 * 60 * 1000; let histLast = 0;
+// only the backups' own keys: a cursor over everything also read every freeze and audio file (hundreds of MB) each time
+const HIST_KEYS = IDBKeyRange.bound('hist:', 'hist;', false, true);
+const histKeys = async () => ((await idbDo('readonly', st => st.getAllKeys(HIST_KEYS))) || []).sort((a, b) => Number(b.slice(5)) - Number(a.slice(5))); // newest first
 async function histList() {
-  const out = await idbDo('readonly', st => { const acc = [], r = st.openCursor(); r.onsuccess = () => { const c = r.result; if (!c) return; if (String(c.key).startsWith('hist:')) acc.push({ key: c.key, ...c.value }); c.continue(); }; return { get result() { return acc; } }; });
+  const out = await idbDo('readonly', st => { const acc = [], r = st.openCursor(HIST_KEYS); r.onsuccess = () => { const c = r.result; if (!c) return; acc.push({ key: c.key, ...c.value }); c.continue(); }; return { get result() { return acc; } }; });
   return (out || []).sort((a, b) => b.t - a.t);
 }
 async function histAdd(why) {
   if (!P.tracks.length) return; const snap = snapshot();
-  const list = await histList(); if (list[0] && list[0].snap === snap) return;
+  const list = await histKeys(); { const l = list[0] && await idbGet(list[0]); if (l && l.snap === snap) return; }
   for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); if (s) { await idbPut('src:' + id, { name: s.name, bytes: s.bytes }); savedSrc.add(id); } }
   const t = Date.now(); await idbPut('hist:' + t, { t, why: why || '自動', name: P.name || '無題の曲', tracks: P.tracks.length, snap }); histLast = t;
-  for (const h of list.slice(HIST_MAX - 1)) await idbDo('readwrite', st => st.delete(h.key));
+  for (const k of list.slice(HIST_MAX - 1)) await idbDo('readwrite', st => st.delete(k));
 }
 async function histRestore(h) {
   await histAdd('戻す前');
@@ -5189,7 +5244,7 @@ function keyLabel() { if (P.key === 'none') return 'なし'; const [k, m] = P.ke
 function openRoll(tr, c) {
   if (typeof closeSteps === 'function' && ST.open) closeSteps();
   R.open = true; R.tr = tr; R.cid = c.id; R.sel.clear(); rollEl.hidden = false;
-  $('#rName').textContent = tr.name + ' / ' + (c.name || 'MIDIクリップ'); syncScaleUi(); syncRollNav();
+  $('#rName').textContent = $('#rName').title = !c.name || c.name === tr.name ? tr.name : tr.name + ' / ' + c.name; syncScaleUi(); syncRollNav();
   try { const rh = Number(localStorage.getItem('gdaw:rowH')); if (rh) R.rowH = clamp(rh, 7, 30); } catch (e) {}
   rollLayout();
   { const beats = Math.max(cnum(c), c.len / cbs(c)); R.ppb = clamp((rsc.clientWidth - R.keyW - 40) / beats, 20, 240); rollLayout(); }
@@ -12595,6 +12650,111 @@ function sgFix(tr, s, now, pos) {
 { const _mt = meters; meters = function (now) { SG.mAt = performance.now(); return _mt.apply(this, arguments); }; }
 SG.timer = setInterval(sgTick, 250);
 
+/* ============ finding your way in a long song, and saying why something is silent or unsaved ============ */
+
+/* 1. the song map: the whole song in one strip under the timeline. The frame is what the timeline shows now;
+   click or drag to go there (both directions, so the 25th track is one click away). The picture is redrawn only
+   when the song changes; scrolling and playing move two boxes. */
+const MINI = { box: null, cv: null, view: null, ph: null, t: 0, key: '', len: 1, w: 0, h: 28 };
+{
+  const box = el('div', '', '<canvas></canvas><i class="mv"></i><i class="mp"></i>'); box.id = 'mini'; box.title = '曲全体の地図：クリックやドラッグで、その場所とトラックへ移動';
+  $('#dock').prepend(box); Object.assign(MINI, { box, cv: box.querySelector('canvas'), view: box.querySelector('.mv'), ph: box.querySelector('.mp') });
+  new ResizeObserver(() => { MINI.w = box.clientWidth; miniDraw(); UI.dirty = true; }).observe(box);
+  const go = e => {
+    const r = box.getBoundingClientRect(), t = clamp((e.clientX - r.left) / r.width, 0, 1) * MINI.len, row = clamp((e.clientY - r.top) / r.height, 0, 1) * P.tracks.length;
+    tl.scrollLeft = Math.max(0, t * UI.pps - W / 2); tl.scrollTop = Math.max(0, row * TH - (Hh - RULER) / 2); UI.dirty = true;
+  };
+  box.addEventListener('pointerdown', e => { if (e.button !== 0 || !P.tracks.length) return; e.preventDefault(); box.setPointerCapture(e.pointerId); MINI.drag = true; go(e); });
+  box.addEventListener('pointermove', e => { if (MINI.drag) go(e); });
+  for (const k of ['pointerup', 'pointercancel']) box.addEventListener(k, () => { MINI.drag = false; });
+  box.addEventListener('wheel', e => { tl.scrollLeft += (e.deltaX || e.deltaY) * MINI.len * UI.pps / Math.max(1, MINI.w) * 0.3; e.preventDefault(); }, { passive: false });
+}
+function miniDraw() {
+  const cv = MINI.cv, w = MINI.w, h = MINI.h; if (!w) return;
+  const dpr = UI.lite ? 1 : window.devicePixelRatio || 1, x = cv.getContext('2d'), n = P.tracks.length;
+  MINI.len = Math.max(endSec() + barSec(), barSec() * 8);
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const sx = w / MINI.len, rh = n ? Math.min(6, h / n) : 0;
+  P.tracks.forEach((tr, i) => {
+    x.fillStyle = tr.color; const y = i * h / n + (h / n - rh) / 2;
+    for (const c of tr.clips) { x.globalAlpha = tr.mute || c.mute ? .16 : .55; x.fillRect(c.start * sx, y, Math.max(1, c.len * sx - .5), Math.max(1, rh - (rh > 2 ? .6 : 0))); }
+  });
+  x.globalAlpha = 1;
+}
+const miniSoon = () => { clearTimeout(MINI.t); MINI.t = setTimeout(() => { miniDraw(); miniView(); }, 120); };
+function miniView() {
+  const s = MINI.w / MINI.len, n = P.tracks.length || 1, a = tl.scrollLeft / UI.pps * s, y = tl.scrollTop / (n * TH) * MINI.h;
+  const vw = Math.max(6, Math.min(W / UI.pps * s, MINI.w - a)), vh = Math.min(MINI.h - Math.min(y, MINI.h - 4), (Hh - RULER) / (n * TH) * MINI.h);
+  const key = [a, y, vw, vh].map(v => v.toFixed(1)).join(); if (key === MINI.key) return; MINI.key = key;
+  Object.assign(MINI.view.style, { transform: `translate(${a.toFixed(1)}px,${y.toFixed(1)}px)`, width: vw.toFixed(1) + 'px', height: Math.max(7, vh).toFixed(1) + 'px' });
+}
+{ const _d = draw; draw = function () { _d(); miniView(); }; }
+{ const _h = drawHead; let last = -1; drawHead = function (pos) { _h(pos); const px = Math.round(pos / MINI.len * MINI.w); if (px !== last) { last = px; MINI.ph.style.transform = `translateX(${px}px)`; } }; }
+{ const _c = changed; changed = function () { const r = _c.apply(this, arguments); miniSoon(); return r; }; }
+{ const _a = afterLoad; afterLoad = function () { const r = _a.apply(this, arguments); miniSoon(); return r; }; }
+
+/* 2. looking around while the song plays: the view used to jump back to the playhead on the next frame, so nothing else
+   could be looked at or edited. Scrolling away now stops the following; it starts again when the playhead is back in
+   view, on the button, or on the next play. */
+const FOLLOW = { off: false, own: null, btn: null };
+{
+  const b = el('button', 'pri', '再生位置へ戻る'); b.id = 'followBtn'; b.hidden = true; b.onclick = () => { followOn(); b.blur(); }; $('#tlWrap').appendChild(b); FOLLOW.btn = b;
+  tl.addEventListener('scroll', () => { if (!T.playing || REC.on) return; const x = tl.scrollLeft; if (FOLLOW.own != null && Math.abs(x - FOLLOW.own) < 2) return; const px = curPos() * UI.pps; if (px < x || px > x + W) FOLLOW.off = true; });
+}
+function followOn() { FOLLOW.off = false; FOLLOW.btn.hidden = true; }
+function followTick(pos) { // called every frame while playing
+  const x = pos * UI.pps, L = tl.scrollLeft, inView = x >= L && x <= L + W * 0.92;
+  if (inView) FOLLOW.off = false;
+  else if (!FOLLOW.off) { tl.scrollLeft = Math.max(0, x - W * 0.08); FOLLOW.own = tl.scrollLeft; }
+  if (FOLLOW.btn.hidden === FOLLOW.off) FOLLOW.btn.hidden = !FOLLOW.off;
+}
+{ const _p = play; play = function () { followOn(); return _p.apply(this, arguments); }; }
+{ const _p = pause; pause = function () { const r = _p.apply(this, arguments); followOn(); return r; }; }
+
+/* 3. the piano roll says when its track cannot be heard, and one click fixes it */
+const RSTATE = { b: null, key: null };
+{ const b = el('button', 'rstate'); b.id = 'rState'; b.hidden = true; $('#rbar .rnav').after(b); RSTATE.b = b;
+  b.onclick = () => { const f = rollClip(); if (!f) return; const k = RSTATE.key;
+    act(() => { if (k === 'mute') f.tr.mute = false; else if (k === 'clip') f.c.mute = false; else if (k === 'group') { const g = groupOf(f.tr); if (g) g.mute = false; } else for (const t of P.tracks) t.solo = false; }, { live: k !== 'clip' });
+    renderHeads(); rollState(); b.blur(); }; }
+function rollState() {
+  const f = R.open && rollClip(), g = f && groupOf(f.tr);
+  const k = !f ? '' : f.tr.mute ? 'mute' : f.c.mute ? 'clip' : g && g.mute ? 'group' : trackGain(f.tr) === 0 && f.tr.vol > -60 ? 'solo' : '';
+  if (k === RSTATE.key) return; RSTATE.key = k; const b = RSTATE.b; b.hidden = !k; if (!k) return;
+  b.textContent = { mute: 'ミュート中', clip: 'クリップがミュート中', group: 'グループがミュート中', solo: 'ほかがソロ中' }[k];
+  b.title = 'このトラックは今鳴りません。クリックで' + (k === 'solo' ? '全部のソロを解除' : 'ミュートを解除');
+}
+{ const _r = drawRoll; drawRoll = function () { const r = _r.apply(this, arguments); rollState(); return r; }; }
+{ const _c = changed; changed = function () { const r = _c.apply(this, arguments); if (R.open) rollState(); return r; }; }
+
+/* 4. the save button carries the unsaved mark; a song that was never saved to a file gets one reminder */
+const SAVEN = { since: 0, said: false };
+{ const _u = updTitle; updTitle = function () {
+  _u(); const u = document.title.startsWith('●') && P.tracks.length > 0, b = $('#saveBtn'), never = u && !UI.filePath; b.classList.toggle('need', u);
+  b.title = (never && window.desktop ? 'まだファイルに保存していない曲です。' : u ? '保存していない変更があります。' : '') + 'プロジェクトをファイルに保存 (Ctrl+S)';
+  if (!never) SAVEN.since = 0; else if (!SAVEN.since) SAVEN.since = Date.now();
+}; }
+setInterval(() => {
+  if (SAVEN.said || !SAVEN.since || !window.desktop || T.playing || REC.on || Date.now() - SAVEN.since < 15 * 60000 || document.querySelector('.modal:not([hidden])')) return;
+  SAVEN.said = true; toast('この曲はまだファイルに保存していません。Ctrl+S で残せます（今はこのPCの中の自動の控えだけ）', 7000);
+}, 20000);
+
+/* 5. export: what will come out is said before the wait, not after it */
+{ const _n = exportNote; exportNote = function () {
+  document.querySelectorAll('#exportModal .seg').forEach(g => g.querySelectorAll('button').forEach(b => b.classList.toggle('on', EX[g.dataset.k] === b.dataset.v))); // the buttons always show what will be used
+  _n(); const note = $('#exportNote'), [a, b] = exportRange(), all = endSec(), w = [], ms = x => { const s = Math.round(x), m = Math.floor(s / 60); return (m ? m + '分' : '') + (s % 60) + '秒'; };
+  if (b - a <= 0) return;
+  if (EX.range === 'loop' && (a > 0.05 || b < all - 0.05)) w.push(`書き出すのはループ範囲の${ms(b - a)}だけです（曲全体は${ms(all)}）`);
+  if (EX.what === 'mix') {
+    const names = l => l.slice(0, 3).map(t => t.name).join('、') + (l.length > 3 ? ` ほか${l.length - 3}本` : ''), solo = P.tracks.filter(t => t.solo), mute = P.tracks.filter(t => t.mute && t.clips.length && t.type !== 'lyric');
+    if (solo.length) w.push(`ソロ中：${names(solo)}（ほかのトラックは入りません）`); if (mute.length) w.push(`ミュート中：${names(mute)}`);
+  }
+  if (w.length) { const u = el('ul', 'warn'); for (const s of w) { const li = el('li'); li.textContent = s; u.appendChild(li); } note.appendChild(u); }
+}; }
+
+/* 6. long track names end in … and show in full on hover */
+{ const _r = renderHeads; renderHeads = function () { _r.apply(this, arguments); for (const n of headList.querySelectorAll('input.nm')) n.title = n.value; }; }
+
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
 $('#kbBtn').onclick = () => { setKb(!KB.on); $('#kbBtn').blur(); };
@@ -12646,7 +12806,7 @@ $('#zOut').onclick = () => zoomTo(UI.pps / 1.4, xT(W / 2), W / 2);
 $('#fileBtn').onclick = e => { const r = e.currentTarget.getBoundingClientRect(); popMenu({ x: r.left, y: r.bottom + 4 }, [{ items: [
   { l: '新しい曲', on: () => $('#newBtn').click() }, { l: '開く…', k: 'Ctrl+O', on: () => openProjectDialog() }, { l: '保存', k: 'Ctrl+S', on: () => saveProject() }, { l: '名前を付けて保存…', k: 'Ctrl+Shift+S', on: () => saveProject(true) }] },
   { items: [{ l: '新しい曲（テンプレートから）…', on: () => templateMenu({ x: r.left, y: r.bottom + 4 }) }, { l: '今の曲をテンプレートとして保存…', on: () => saveTemplate() }] },
-  { items: [{ l: '書き出し（WAV・MP3・MIDIなど）…', k: 'Ctrl+E', on: () => openExport() }, { l: '歌声合成用に書き出す（VoiSona用MusicXML・MIDI・UST）…', on: () => openVocalExport() }, { l: 'オーディオ・MIDIファイルを読み込む…', on: () => { ensureAC(); $('#fileWav').click(); } }] },
+  { items: [{ l: '書き出し（WAV・MP3・MIDIなど）…', k: 'Ctrl+E', on: () => openExport() }, { l: '歌声合成用に書き出す（VoiSonaなど）…', on: () => openVocalExport() }, { l: 'オーディオ・MIDIファイルを読み込む…', on: () => { ensureAC(); $('#fileWav').click(); } }] },
   { items: [{ l: 'バックアップの履歴（前の状態に戻す）…', on: () => openHistory() }, { l: 'オーディオ設定（マイク・出力・遅れ）…', on: () => openAudioSettings() }, ...(window.desktop && window.desktop.update ? [{ l: 'アップデートを確認', on: () => appUpdate(true) }] : [])] }]); };
 // key in the top bar (BandLab shows the song key next to the tempo)
 (() => {
@@ -12940,8 +13100,7 @@ function frame(now) {
   // only touch the DOM when the text changes: rewriting the same text every frame makes the page re-layout 60 times a second while idle
   { const b = fmtBar(pos), t = fmtTime(pos); if (b !== FR_TXT.b) { FR_TXT.b = b; PBAR.textContent = b; } if (t !== FR_TXT.t) { FR_TXT.t = t; PTIME.textContent = t; } }
   if (T.playing) {
-    const x = pos * UI.pps;
-    if (x > tl.scrollLeft + W * 0.92 || x < tl.scrollLeft) tl.scrollLeft = Math.max(0, x - W * 0.08);
+    followTick(pos);
   }
   // meters only while something is sounding (and ~2 s after) to keep the page idle when nothing plays
   if (ac && (T.playing || quiet < 120) && (!UI.lite || fcount % 4 === 0)) quiet = meters(now) || T.playing ? 0 : quiet + 1;
