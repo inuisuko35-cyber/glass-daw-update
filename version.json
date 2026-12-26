@@ -1,8 +1,8 @@
 {
- "build": 202612262100,
- "sha256": "076d319590ae5dd10f025ada01a95208fc1fc6cd67dc37fa13a12ea5b1286614",
+ "build": 202612262200,
+ "sha256": "c723a41a13feb022c8cc27fef0c9b9ab93eedf61738c35d490afc0d1088e185a",
  "shell": 2,
- "note": "書き出しでVSTの音が抜けないように（抜けたら再生と同じ音に入れ替え）／開いたばかりのVSTの最初の音を確かめてから使うように",
+ "note": "書き出しでVSTの音が抜けないように（フリーズ済みのVSTトラックは再生と同じ音で書き出す）／書き出しのメモリを大きく減らす",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",

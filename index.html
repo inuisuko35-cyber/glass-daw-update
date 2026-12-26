@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612262100">
+<meta name="gd-build" content="202612262200">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8479,7 +8479,7 @@ const VST_WANT = new Set(); // { ids: track ids, or null = the whole song } whil
 function vstWanted(tr) {
   if (typeof frzRests !== 'function' || !frzRests(tr)) return true;
   if (frzState(tr) === 'ok' && vstAhead(tr)) return true; // (about to be edited or played)
-  for (const w of VST_WANT) if (!w.ids || w.ids.has(tr.id)) return true; return false;
+  for (const w of VST_WANT) if (w.ids ? w.ids.has(tr.id) : !VSTX.has(tr.id)) return true; return false;
 }
 function vstMissing() {
   const out = [];
@@ -8503,10 +8503,11 @@ let vstT = null;
 function vstKick() { clearTimeout(vstT); vstT = setTimeout(vstWork, 250); }
 setInterval(() => { if (vstOk() && P.tracks.some(vstHasPlug) && vstMissing().length) vstKick(); }, 700);
 // every clip an offline render needs is there (toMaster: the render's own tracks, for a freeze: only those)
-async function vstReady(toMaster, to = Infinity) {
+async function vstReady(toMaster, to = Infinity, sr = 0) {
   vstxEnd(); VSTX.to = to; VST.lastBad = [];
-  if (!vstOk() || !P.tracks.some(t => vstHasPlug(t) && !rtOn(t))) return;
-  const only = typeof frzOnlyOf === 'function' && frzOnlyOf(toMaster), w = { ids: only ? new Set(only.keys()) : null }; VST_WANT.add(w);
+  if (!vstOk()) return; const only = typeof frzOnlyOf === 'function' && frzOnlyOf(toMaster); if (!only && sr) await vstUseFreezes(sr);
+  if (!P.tracks.some(t => vstHasPlug(t) && !rtOn(t))) return;
+  const w = { ids: only ? new Set(only.keys()) : null }; VST_WANT.add(w);
   try {
     // a clip that could not be rendered before gets another chance now instead of staying silent
     if (!only) for (const t of P.tracks) if (vstHasPlug(t) && !rtOn(t)) for (const c of t.clips) if (c.notes && !c.mute && VST.bufs.get(vstKey(t, c)) === null) VST.bufs.delete(vstKey(t, c));
@@ -8551,7 +8552,7 @@ async function vstRef(tr) { // the stored copy of a freeze that is up to date
 }
 async function vstVerify() {
   for (const tr of P.tracks) {
-    if (!vstHasPlug(tr) || rtOn(tr)) continue; const clips = tr.clips.filter(c => c.notes && !c.mute); if (!clips.length) continue;
+    if (!vstHasPlug(tr) || rtOn(tr) || VSTX.has(tr.id)) continue; const clips = tr.clips.filter(c => c.notes && !c.mute); if (!clips.length) continue;
     const ref = await vstRef(tr), log = []; let swap = false, bad = false;
     for (const c of clips) {
       const k = vstKey(tr, c), notes = vstNotes(tr, c); let b = VST.bufs.get(k); if (b === 'empty') continue;
@@ -8574,10 +8575,61 @@ async function vstVerify() {
     if (bad) VST.lastBad.push(tr.name);
   }
 }
-async function vstFrzCopy(tr) {
+// a freeze is the plug-ins' own output (32-bit float), checked when it was made, and the very thing playback plays. Exports use it for
+// every track with plug-ins whose freeze is up to date and whole: the file then sounds like playback, and the plug-ins of the whole
+// song do not have to run at once (21 of them left 350 MB free on ui's 8 GB PC, and a freshly opened one can come out wrong)
+async function vstUseFreezes(sr) {
+  if (typeof frzState !== 'function') return;
+  for (const tr of P.tracks) {
+    if (tr.type === 'bus' || !tr.frz || !(vstHasPlug(tr) || tr.fx.some(vstFxOn)) || frzState(tr) !== 'ok') continue;
+    const f = await vstFrzCopy(tr, sr); if (f) VSTX.set(tr.id, f);
+  }
+}
+async function vstFrzCopy(tr, sr = 0) {
   const f = FRZ.get(tr.id), v = f && frzState(tr) === 'ok' && await idbGet('frz:' + tr.id).catch(() => null); if (!v || !v.ch || !v.ch.length || v.sig !== f.sig) return null;
-  const buf = new AudioBuffer({ numberOfChannels: v.ch.length, length: v.ch[0].length, sampleRate: v.sr }); v.ch.forEach((d, c) => buf.copyToChannel(d, c));
-  return { buf, from: v.from, len: v.len, sig: v.sig };
+  const mk = (ch, r) => { const b = new AudioBuffer({ numberOfChannels: ch.length, length: ch[0].length, sampleRate: r }); ch.forEach((d, c) => b.copyToChannel(d, c)); return b; };
+  let buf = mk(v.ch, v.sr);
+  if (sr && vstHasPlug(tr)) { // (when it is chosen without a render to compare with)
+    const notes = frzVstNotes(tr, v.from), no = notes ? [...vstVoiceCuts(buf, notes), ...vstMissed(buf, notes)] : [];
+    if (no.length) { console.warn('export: the freeze of', tr.name, 'may have holes at', no.slice(0, 8).map(t => (v.from + t).toFixed(2)).join(', '), '-> its plug-in is rendered'); return null; }
+  }
+  if (sr && sr !== v.sr) { const ch = []; for (const d of v.ch) ch.push(await vstResample(d, v.sr, sr)); buf = mk(ch, sr); }
+  const o = { buf, from: v.from, len: v.len, sig: v.sig }, segs = frzSplit(buf, v.len);
+  if (segs) { o.segs = segs.map(([a, b]) => ({ a, buf: mk(vstChs(buf).map(d => d.subarray(a, b)), buf.sampleRate) })); o.buf = null; }
+  return o;
+}
+// another sample rate, with a long windowed sinc (flat to 20 kHz, aliases below -100 dB; a buffer played at another rate would be
+// interpolated roughly instead). Stretches of silence stay exactly 0
+const VST_RS = new Map();
+async function vstResample(x, a, b) {
+  const g = (function f(p, q) { return q ? f(q, p % q) : p; })(a, b), L = b / g, M = a / g, H = Math.ceil(80 * Math.max(1, a / b)), N = 2 * H, key = a + ':' + b; let T = VST_RS.get(key);
+  if (!T) { // one row of N taps per phase
+    const fc = 0.5 * Math.min(1, b / a) * 0.955, i0 = z => { let s = 1, t = 1; for (let k = 1; k < 40; k++) { t *= (z / 2 / k) ** 2; s += t; } return s; }, B0 = i0(10); T = new Float64Array(L * N);
+    for (let p = 0; p < L; p++) { let sum = 0; for (let k = 0; k < N; k++) { const t = k - H + 1 - p / L, w = Math.abs(t) >= H ? 0 : i0(10 * Math.sqrt(1 - (t / H) ** 2)) / B0, v = 2 * fc * (t === 0 ? 1 : Math.sin(2 * Math.PI * fc * t) / (2 * Math.PI * fc * t)) * w; T[p * N + k] = v; sum += v; } for (let k = 0; k < N; k++) T[p * N + k] /= sum; }
+    VST_RS.clear(); VST_RS.set(key, T);
+  }
+  const n = Math.ceil(x.length * b / a), y = new Float32Array(n), Q = 4096;
+  for (let s = 0; s < n; s += Q) {
+    const e = Math.min(n, s + Q), lo = Math.max(0, Math.floor(s * M / L) - H), hi = Math.min(x.length, Math.floor(e * M / L) + H + 1); let z = true; for (let i = lo; i < hi; i++) if (x[i] !== 0) { z = false; break; }
+    if (!z) for (let i = s; i < e; i++) { const q = i * M, c = Math.floor(q / L), r = (q - c * L) * N, o = c - H + 1; let v = 0; const k0 = Math.max(0, -o), k1 = Math.min(N, x.length - o); for (let k = k0; k < k1; k++) v += x[o + k] * T[r + k]; y[i] = v; }
+    if (s % (Q * 16) === 0) await new Promise(r => setTimeout(r, 0));
+  }
+  return y;
+}
+// a plug-in opened for a render that is made block by block (リアルタイム): play it a few notes first until two tries sound the same,
+// so that it does not start while its samples are still loading
+async function vstWarmUp(id, tr) {
+  const op = VST.open.get(id); if (!op || VST_WARM.has(op)) return; VST_WARM.add(op);
+  const c = tr.clips.find(c => c.notes && !c.mute && c.notes.length); if (!c) return;
+  const all = vstNotes(tr, c), t0 = all.length ? Math.min(...all.map(n => n[0])) : 0, notes = all.filter(n => n[0] < t0 + 8).map(n => [n[0] - t0, Math.min(n[1], 8), n[2], n[3]]); if (!notes.length) return;
+  let lv = null, m0 = 0;
+  for (let k = 0; k < 6; k++) {
+    const r = await vstCall({ op: 'render', id, sr: DEC_SR, bpm: 60 / cbs(c), notes, secs: 10 }); if (!r || !r.ok) return;
+    decodeCtx = decodeCtx || new OfflineAudioContext(2, DEC_SR, DEC_SR);
+    const b = await decodeCtx.decodeAudioData(r.wav.buffer.slice(r.wav.byteOffset, r.wav.byteOffset + r.wav.byteLength)), l = vstLevel(b), m = vstMissed(b, notes).length + vstVoiceCuts(b, notes).length;
+    if (lv !== null) { if (Math.abs(l - lv) < 0.5 && m === m0) return; console.warn('VST: still loading its samples?', tr.inst.p.name, lv.toFixed(1), l.toFixed(1), 'dB'); await new Promise(res => setTimeout(res, 500 * k)); }
+    lv = l; m0 = m;
+  }
 }
 
 // playback: each rendered clip plays once per pass, from wherever the pass starts
@@ -8600,7 +8652,7 @@ function scheduleVst(ctx, G, from, to, when, out) {
   }
 }
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { _sa(ctx, G, from, to, when, out); scheduleVst(ctx, G, from, to, when, out); }; }
-{ const _ro = renderOffline; renderOffline = async function (o) { await vstReady(o && o.toMaster, o && o.to); try { return await _ro(o); } finally { vstxEnd(); } }; }
+{ const _ro = renderOffline; renderOffline = async function (o) { await vstReady(o && o.toMaster, o && o.to, o && o.sr); try { return await _ro(o); } finally { vstxEnd(); } }; }
 { const _st = stopSources; stopSources = function (at) { VST_STARTED.clear(); return _st(at); }; }
 
 // playing the keyboard / preview: the note is rendered on the spot (a short delay)
@@ -8809,6 +8861,7 @@ async function rtStart(s) {
     const p = s.params(); if (!p || !p.cid) return false;
     if (!(await vstEnsure(s.id, p))) return false;
     if (RT.ready.get(s.id) === s.ctx.sampleRate + ':' + s.B) return true;
+    if (s.offline && s.tr) await vstWarmUp(s.id, s.tr);
     // right after the app (and the helper) start, the helper's audio port can refuse the first connects: try again
     let r = await vstCall({ op: 'stream', id: s.id, sr: s.ctx.sampleRate, block: s.B });
     for (let k = 0; k < 4 && !r.ok && /audio connection/.test(r.error || ''); k++) {
@@ -8968,7 +9021,7 @@ const rtNeeded = () => rtAvail() && (P.tracks.some(rtOn) || allFx().some(vstFxOn
   for (const tr of P.tracks) {
     if (tr.type !== 'midi' || !rtOn(tr)) continue; const t = G.tracks.get(tr.id); if (!t) continue;
     const s = rtMake(ctx, (live ? 'L:' : 'O:') + tr.id, live ? tr.id : 'x-' + tr.id, false, () => tr.inst.p, () => vstAutoList(tr, 'vp:'));
-    try { s.node.disconnect(); } catch (e) {}
+    s.tr = tr; try { s.node.disconnect(); } catch (e) {}
     const g = gn(ctx, db2g(tr.inst.p.vol || 0)); s.node.connect(g); g.connect(t.inp); s.vol = g;
     G.vstInst.set(tr.id, s);
   }
@@ -9069,7 +9122,7 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
 // ---- export: the offline context stops after each block until the helper has answered it
 { const _ro = renderOffline; renderOffline = async function (o) {
   if (!rtNeeded()) return _ro(o);
-  await vstReady(o.toMaster, o.to);
+  await vstReady(o.toMaster, o.to, o.sr);
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   await ensureLibs(true); await ensureDerivedAll();
   const probe = { sampleRate: sr }, latF = rtLatencyFor(probe, toMaster);
@@ -12749,7 +12802,7 @@ function natWaFiles(rc) { // planar float32 of every buffer and curve the graph 
 async function natWaRender(o) {
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   const t0 = performance.now();
-  if (typeof vstReady === 'function') await vstReady(toMaster, to);
+  if (typeof vstReady === 'function') await vstReady(toMaster, to, sr);
   if (typeof tstUsed === 'function' && tstUsed() && typeof tstLoad === 'function') await tstLoad();
   await ensureLibs(true); await ensureDerivedAll();
   const vst = typeof rtNeeded === 'function' && rtNeeded();
