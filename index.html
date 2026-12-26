@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612262200">
+<meta name="gd-build" content="202612262300">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8575,8 +8575,8 @@ async function vstVerify() {
     if (bad) VST.lastBad.push(tr.name);
   }
 }
-// a freeze is the plug-ins' own output (32-bit float), checked when it was made, and the very thing playback plays. Exports use it for
-// every track with plug-ins whose freeze is up to date and whole: the file then sounds like playback, and the plug-ins of the whole
+// a freeze is the plug-ins' own output (32-bit float), checked for holes when it was made, and the very thing playback plays. Exports use it for
+// every track with plug-ins whose freeze is up to date: the file then sounds like playback, and the plug-ins of the whole
 // song do not have to run at once (21 of them left 350 MB free on ui's 8 GB PC, and a freshly opened one can come out wrong)
 async function vstUseFreezes(sr) {
   if (typeof frzState !== 'function') return;
@@ -8589,9 +8589,8 @@ async function vstFrzCopy(tr, sr = 0) {
   const f = FRZ.get(tr.id), v = f && frzState(tr) === 'ok' && await idbGet('frz:' + tr.id).catch(() => null); if (!v || !v.ch || !v.ch.length || v.sig !== f.sig) return null;
   const mk = (ch, r) => { const b = new AudioBuffer({ numberOfChannels: ch.length, length: ch[0].length, sampleRate: r }); ch.forEach((d, c) => b.copyToChannel(d, c)); return b; };
   let buf = mk(v.ch, v.sr);
-  if (sr && vstHasPlug(tr)) { // (when it is chosen without a render to compare with)
-    const notes = frzVstNotes(tr, v.from), no = notes ? [...vstVoiceCuts(buf, notes), ...vstMissed(buf, notes)] : [];
-    if (no.length) { console.warn('export: the freeze of', tr.name, 'may have holes at', no.slice(0, 8).map(t => (v.from + t).toFixed(2)).join(', '), '-> its plug-in is rendered'); return null; }
+  if (sr && vstHasPlug(tr) && !rtOn(tr)) { // whole notes missing in the freeze: its clips are rendered and compared (vstVerify). A real-time track cannot be compared: it plays what playback plays
+    const no = vstMissed(buf, frzVstNotes(tr, v.from) || []); if (no.length) { console.warn('export: the freeze of', tr.name, 'lacks notes at', no.slice(0, 8).map(t => (v.from + t).toFixed(2)).join(', '), '-> its plug-in is rendered'); return null; }
   }
   if (sr && sr !== v.sr) { const ch = []; for (const d of v.ch) ch.push(await vstResample(d, v.sr, sr)); buf = mk(ch, sr); }
   const o = { buf, from: v.from, len: v.len, sig: v.sig }, segs = frzSplit(buf, v.len);
@@ -11571,6 +11570,22 @@ async function afStep() {
     }
   } finally { AF.busy = false; }
 }
+// before an export: plug-in instruments that run in real time and were edited a moment ago are frozen first (what afStep would do a
+// little later). A freeze is checked for holes and made again when it has some; a plug-in running straight into the export is not
+async function afForExport(say) {
+  if (!AF.on || !ac) return;
+  for (let k = 0; k < 100 && FRZ_LOAD.size; k++) await new Promise(r => setTimeout(r, 200));
+  for (const t of [...P.tracks]) {
+    if (t.type !== 'midi' || t.mute || !rtOn(t) || afActive(t) || !t.clips.some(c => c.notes && c.notes.length && !c.mute)) continue;
+    if (FRZ_JOB.has(t.id)) await FRZ_JOB.get(t.id).catch(() => {});
+    if (frzState(t) === 'ok') continue;
+    const secs = Math.max(...t.clips.map(c => c.start + c.len)) - Math.min(...t.clips.map(c => c.start)) + 3; if (afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return;
+    const own = !!t.frz; if (say) say(t.name);
+    try { await freezeTrack(t, { quiet: true }); } catch (e) { console.warn('freeze before the export', e); }
+    if (!own && t.frz && FRZ.has(t.id)) t.frzA = true;
+  }
+  afBar();
+}
 setInterval(() => { afStep().catch(e => console.warn('auto-freeze', e)); }, 1500);
 // opening its plug-in window (or recording on it): it plays live right away. Editing it does that by itself (the freeze goes stale)
 setInterval(() => {
@@ -13259,6 +13274,7 @@ $('#exportGo').onclick = async () => {
   const sr = Number(EX.sr), bits = Number(EX.bits), base = safeName($('#pname').value), go = $('#exportGo');
   go.disabled = true;
   try {
+    if (EX.what !== 'midi') await afForExport(n => { $('#exportNote').textContent = `「${n}」の音を準備中…`; });
     if (EX.what === 'mix') {
       $('#exportNote').textContent = 'ミックスを書き出し中…';
       const buf = await renderOffline({ from: a, to: b, tail: Number(EX.tail), sr });
