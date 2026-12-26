@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612221230">
+<meta name="gd-build" content="202612261900">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1582,9 +1582,9 @@ function histSong(s) { const p = hUnpack(s.h); p.tracks = s.t.map(hUnpack); retu
 function begin() { if (H.pend == null) H.pend = histSnap(); }
 function end(opts = {}) {
   if (H.pend == null) return;
-  const s = histSnap();
-  if (!histSame(s, H.pend)) { H.u.push(H.pend); if (H.u.length > 300) H.u.shift(); H.r.length = 0; changed(opts); }
-  H.pend = null; updUndo();
+  const s = histSnap(), was = H.pend; H.pend = null; // closed first: an error (or another edit) inside changed() must not leave it open
+  if (!histSame(s, was)) { H.u.push(was); if (H.u.length > 300) H.u.shift(); H.r.length = 0; changed(opts); }
+  updUndo();
 }
 function act(fn, opts) { begin(); fn(); end(opts); }
 function undo() { end(); if (!H.u.length) return; H.r.push(histSnap()); P = histSong(H.u.pop()); afterLoad(true); toast('元に戻しました'); }
@@ -1592,14 +1592,16 @@ function redo() { end(); if (!H.r.length) return; H.u.push(histSnap()); P = hist
 function updUndo() { $('#undoBtn').disabled = !H.u.length; $('#redoBtn').disabled = !H.r.length; }
 function changed(opts = {}) {
   for (const t of P.tracks) autoClean(t); autoClean(P.master);
-  if (!opts.live) { renderHeads(); renderInsp(); if (T.playing) replan(); }
-  syncGraph(); syncTopBar(); UI.dirty = true; autosaveSoon(); updTitleSoon();
+  if (!opts.live) { if (typeof headsSame === 'function' && headsSame()) layout(); else renderHeads(); renderInsp(); }
+  const g0 = LG; syncGraph(); if (!opts.live && T.playing && LG === g0) replan(); // (a new graph has started playing from here already)
+  if (typeof libsWake === 'function') libsWake();
+  syncTopBar(); UI.dirty = true; autosaveSoon(); updTitleSoon();
 }
 function afterLoad(keepSel) {
   if (!keepSel) UI.sel.clear();
   for (const id of [...UI.sel]) if (!findClip(id)) UI.sel.delete(id);
-  normalize(P); if (libsNeeded().size) ensureLibs(); if (typeof ensureDerivedAll === 'function') ensureDerivedAll(); renderHeads(); renderInsp(); syncGraph(); syncTopBar(); updUndo(); UI.dirty = true;
-  if (T.playing) replan();
+  normalize(P); const g0 = LG; if (libsNeeded().size) ensureLibs(); if (typeof ensureDerivedAll === 'function') ensureDerivedAll(); renderHeads(); renderInsp(); syncGraph(); syncTopBar(); updUndo(); UI.dirty = true;
+  if (T.playing && LG === g0) replan();
   autosaveSoon();
 }
 
@@ -2396,7 +2398,10 @@ function ensureAC() {
 const MT = { an: new Map(), master: null, kL: null, kR: null };
 function rebuildLive() {
   if (!ac) return;
-  const wasPlaying = T.playing; if (wasPlaying) { UI.pos = curPos(); stopSources(); } // keep playing from where we are
+  // keep playing from where we are. On the native engine the old graph goes silent at once, but the page's clock runs
+  // LIVE_AHEAD in front of what is heard: going on from the page's position skipped that stretch, and a drum hit in it was
+  // simply gone. So it goes on from the spot that was sounding (not while recording: the take is lined up with the clock)
+  const wasPlaying = T.playing; if (wasPlaying) { UI.pos = heardPos(); stopSources(); }
   let pool = null;
   if (LG) {
     try { LG.master.fader.disconnect(); } catch (e) {} LG.starters.forEach(s => s.stop && s.stop()); LG.bends.forEach(b => { try { b.stop(); b.disconnect(); } catch (e) {} });
@@ -2423,6 +2428,12 @@ function rebuildLive() {
 function syncGraph() {
   if (!ac) return;
   if (graphSig() !== liveSig || !LG) { rebuildLive(); return; }
+  syncMix();
+}
+// only faders, pans and sends: while one of them is dragged nothing else can have changed, and comparing the whole graph on
+// every mouse move was most of the drag's work
+function syncMix() {
+  if (!ac) return; if (!LG) { syncGraph(); return; }
   const now = ac.currentTime;
   for (const tr of P.tracks) {
     const t = LG.tracks.get(tr.id); if (!t) continue;
@@ -2500,16 +2511,18 @@ function declick() {
 function play() {
   ensureAC(); stopSources(T.playing ? declick() : 0); clearInterval(T.timer);
   if (!LG) return;
-  const now = ac.currentTime + 0.05, [la, lb] = loopSec();
+  const live2 = typeof LiveCtx === 'function' && ac instanceof LiveCtx, now = ac.currentTime + (live2 ? ac.lead : 0.05), [la, lb] = loopSec();
   Object.assign(T, { playing: true, t0: now, from: UI.pos, la, lb, loop: P.loop.on && lb - la > 0.05 && UI.pos < lb });
   T.passEnd = T.loop ? lb : Math.max(endSec(), UI.pos) + barSec() * 2;   // song time where this pass ends
   T.passCtx = now - UI.pos;                                               // ctx time = passCtx + songTime (this pass)
   T.done = UI.pos;                                                         // scheduled up to this song time
+  HEAD.at = UI.pos; HEAD.chase = true;
   T.firstEnd = now + (T.passEnd - UI.pos);
   for (const s of LG.starters) s.start(now, UI.pos);
   autoPark(now, UI.pos);
   pump();
   T.timer = setInterval(pump, 50);
+  if (live2) ac.leadCheck();
   syncTopBar();
 }
 function pump() {
@@ -2517,13 +2530,13 @@ function pump() {
   const horizon = ac.currentTime + LOOKAHEAD;
   for (let guard = 0; guard < 64; guard++) {
     const upto = Math.min(T.passEnd, horizon - T.passCtx);
-    if (upto > T.done + 1e-6) { scheduleRange(T.done, upto, T.passCtx + T.done); T.done = upto; }
+    if (upto > T.done + 1e-6) { scheduleRange(T.done, upto, T.passCtx + T.done); T.done = upto; HEAD.at = null; HEAD.chase = false; }
     if (T.done < T.passEnd - 1e-6) break;
     if (!T.loop) { if (ac.currentTime > T.passCtx + T.passEnd) pause(); return; }
     // wrap the loop: next pass starts at loop start
     const next = T.passCtx + T.passEnd;
     if (next > horizon) break;
-    T.passCtx = next - T.la; T.done = T.la; T.passEnd = T.lb;
+    T.passCtx = next - T.la; T.done = T.la; T.passEnd = T.lb; HEAD.at = T.la; HEAD.chase = false; // (held notes ring on over the loop's end by themselves)
     for (const s of LG.starters) s.start(next, T.la);
   }
 }
@@ -2533,6 +2546,10 @@ function curPos() {
   if (n < T.t0) return T.from;
   if (!T.loop || n < T.firstEnd) return T.from + (n - T.t0);
   return T.la + ((n - T.firstEnd) % (T.lb - T.la));
+}
+function heardPos() {
+  const p = curPos(); if (typeof LiveCtx !== 'function' || !(ac instanceof LiveCtx) || (typeof REC !== 'undefined' && REC.on)) return p;
+  return Math.max(T.loop && ac.currentTime >= T.firstEnd ? T.la : T.from, p - LIVE_AHEAD);
 }
 function pause() {
   if (!T.playing) return; UI.pos = curPos(); T.playing = false; stopSources(declick()); clearInterval(T.timer);
@@ -3005,13 +3022,14 @@ async function saveProject(ask) {
 }
 /* saved / unsaved: the title shows ● while there are changes since the last save */
 function markSaved(why = '保存') { UI.savedSnap = histSnap(); updTitle(); if (why && P.tracks.length && typeof histAdd === 'function') histAdd(why); }
-function isUnsaved() { return UI.savedSnap != null ? !histSame(histSnap(), UI.savedSnap) : P.tracks.length > 0; }
+let titleQ = false; // right after an edit the title compares the undo step just taken (the same content); questions like 保存していない変更 always look at the song itself
+function isUnsaved() { if (titleQ && hLast && H.pend == null && UI.savedSnap != null) return !histSame(hLast, UI.savedSnap); return UI.savedSnap != null ? !histSame(histSnap(), UI.savedSnap) : P.tracks.length > 0; }
 let titleT = 0;
 function updTitle() {
   const u = isUnsaved(); document.title = (u ? '● ' : '') + (P.name || '無題の曲') + ' — UIDAW';
   const n = $('#pname'); if (n) n.classList.toggle('unsaved', u);
 }
-function updTitleSoon() { clearTimeout(titleT); titleT = setTimeout(updTitle, 250); }
+function updTitleSoon() { clearTimeout(titleT); titleT = setTimeout(() => { titleQ = true; try { updTitle(); } finally { titleQ = false; } }, 250); }
 async function openProjectDialog() {
   if (window.desktop && window.desktop.openProject) {
     if (isUnsaved() && P.tracks.length && !confirm('今の曲に保存していない変更があります。開きますか？（変更は消えます）')) return;
@@ -3064,11 +3082,13 @@ async function histList() {
   const out = await idbDo('readonly', st => { const acc = [], r = st.openCursor(HIST_KEYS); r.onsuccess = () => { const c = r.result; if (!c) return; acc.push({ key: c.key, ...c.value }); c.continue(); }; return { get result() { return acc; } }; });
   return (out || []).sort((a, b) => b.t - a.t);
 }
+let histSig = ''; // the newest backup, so the next one need not read several MB back to compare
 async function histAdd(why) {
   if (!P.tracks.length) return; const snap = snapshot();
-  const list = await histKeys(); { const l = list[0] && await idbGet(list[0]); if (l && l.snap === snap) return; }
+  const list = await histKeys(); const sg = snap.length + ':' + hashStr(snap);
+  if (histSig) { if (histSig === sg) return; } else { const l = list[0] && await idbGet(list[0]); if (l && l.snap === snap) { histSig = sg; return; } }
   for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); if (s) { await idbPut('src:' + id, { name: s.name, bytes: s.bytes }); savedSrc.add(id); } }
-  const t = Date.now(); await idbPut('hist:' + t, { t, why: why || '自動', name: P.name || '無題の曲', tracks: P.tracks.length, snap }); histLast = t;
+  const t = Date.now(); await idbPut('hist:' + t, { t, why: why || '自動', name: P.name || '無題の曲', tracks: P.tracks.length, snap }); histLast = t; histSig = sg;
   for (const k of list.slice(HIST_MAX - 1)) await idbDo('readwrite', st => st.delete(k));
 }
 async function histRestore(h) {
@@ -3096,7 +3116,7 @@ async function openHistory() {
 }
 const savedSrc = new Set();
 let asTimer = null;
-function autosaveSoon() { clearTimeout(asTimer); asTimer = setTimeout(autosave, 1500); }
+function autosaveSoon() { clearTimeout(asTimer); asTimer = setTimeout(() => { if (H.pend != null) autosaveSoon(); else autosave(); }, 1500); } // (not in the middle of a drag)
 // a song from last time is waiting for 復元/破棄: never overwrite it with the empty start-up song
 // (an update switch right after start saved the empty song over it, 2026-12-08)
 let restorePending = null;
@@ -3176,7 +3196,7 @@ function renderHeads() {
     el.querySelector('.more').onclick = e => { const r = e.currentTarget.getBoundingClientRect(); trackMenu(tr, { x: r.left, y: r.bottom + 4 }); };
     if (canRec) el.querySelector('.rc').onclick = () => { UI.selTrack = tr.id; renderHeads(); toggleRec(); };
     const live = (inp, apply) => {
-      inp.addEventListener('input', () => { begin(); apply(Number(inp.value)); syncGraph(); });
+      inp.addEventListener('input', () => { begin(); apply(Number(inp.value)); syncMix(); });
       inp.addEventListener('change', () => { end({ live: true }); inp.blur(); });
     };
     live(vol, v => { tr.vol = v; el.querySelector('.vv').textContent = fmtDb(v); });
@@ -3230,9 +3250,9 @@ function panDrag(k, get, apply) {
   k.addEventListener('pointerdown', e => {
     e.preventDefault(); e.stopPropagation(); k.setPointerCapture(e.pointerId); begin();
     const y0 = e.clientY, v0 = get();
-    const mv = ev => { const v = Math.round(clamp(v0 + (y0 - ev.clientY) / 100, -1, 1) * 100) / 100; apply(Math.abs(v) < 0.04 ? 0 : v); setPanKnob(k, get()); syncGraph(); };
-    const up = () => { k.removeEventListener('pointermove', mv); k.removeEventListener('pointerup', up); end({ live: true }); };
-    k.addEventListener('pointermove', mv); k.addEventListener('pointerup', up);
+    const mv = ev => { const v = Math.round(clamp(v0 + (y0 - ev.clientY) / 100, -1, 1) * 100) / 100; apply(Math.abs(v) < 0.04 ? 0 : v); setPanKnob(k, get()); syncMix(); };
+    const up = () => { k.removeEventListener('pointermove', mv); k.removeEventListener('pointerup', up); k.removeEventListener('pointercancel', up); end({ live: true }); };
+    k.addEventListener('pointermove', mv); k.addEventListener('pointerup', up); k.addEventListener('pointercancel', up);
   });
 }
 /* track header: right-click menu and drag to reorder */
@@ -3792,7 +3812,7 @@ function renderMixer() {
     const vol = s.querySelector('.vol'), pan = s.querySelector('.pan'); vol.value = tr.vol; setPanKnob(pan, tr.pan);
     s.querySelector('.vv').textContent = fmtDb(tr.vol) + ' dB'; s.querySelector('.pv').textContent = fmtPan(tr.pan);
     s.querySelector('.m').classList.toggle('on', tr.mute); s.querySelector('.s').classList.toggle('on', tr.solo);
-    vol.addEventListener('input', () => { begin(); tr.vol = Number(vol.value); s.querySelector('.vv').textContent = fmtDb(tr.vol) + ' dB'; syncGraph(); });
+    vol.addEventListener('input', () => { begin(); tr.vol = Number(vol.value); s.querySelector('.vv').textContent = fmtDb(tr.vol) + ' dB'; syncMix(); });
     vol.addEventListener('change', () => { end({ live: true }); vol.blur(); });
     vol.addEventListener('dblclick', () => act(() => { tr.vol = 0; }, { live: true }));
     panDrag(pan, () => tr.pan, v => { tr.pan = v; s.querySelector('.pv').textContent = fmtPan(v); });
@@ -3806,7 +3826,7 @@ function renderMixer() {
   }
   const m = el('div', 'strip master', `<div class="sn"><b>マスター</b></div><div class="pk ghost"></div><span class="pv"></span><div class="fd"><input type="range" class="vol" min="-24" max="6" step="0.1"><div class="meter"><i></i></div></div><span class="vv"></span><div class="ms"></div><button class="fxs">FX${P.master.fx.length ? ' ' + P.master.fx.length : ''}</button>`);
   const mv = m.querySelector('.vol'); mv.value = P.master.vol; m.querySelector('.vv').textContent = fmtDb(P.master.vol) + ' dB';
-  mv.addEventListener('input', () => { begin(); P.master.vol = Number(mv.value); m.querySelector('.vv').textContent = fmtDb(P.master.vol) + ' dB'; syncGraph(); });
+  mv.addEventListener('input', () => { begin(); P.master.vol = Number(mv.value); m.querySelector('.vv').textContent = fmtDb(P.master.vol) + ' dB'; syncMix(); });
   mv.addEventListener('change', () => { end({ live: true }); mv.blur(); });
   m.querySelector('.fxs').onclick = () => openTab('master');
   MIXM.set('master', m.querySelector('.meter i'));
@@ -3929,7 +3949,7 @@ const FONT = getComputedStyle(document.body).fontFamily, FONT_MONO = getComputed
 function layout() {
   const r = tl.getBoundingClientRect(); DPR = UI.lite ? 1 : window.devicePixelRatio || 1;
   W = tl.clientWidth; Hh = tl.clientHeight;
-  cv.width = Math.round(r.width * DPR); cv.height = Math.round(r.height * DPR);
+  const cw = Math.round(r.width * DPR), ch = Math.round(r.height * DPR); if (cv.width !== cw) cv.width = cw; if (cv.height !== ch) cv.height = ch; // (setting it clears and re-allocates the canvas)
   const total = Math.max(endSec() + barSec() * 8, barSec() * 64, (tl.scrollLeft + W) / UI.pps);
   spacer.style.width = Math.ceil(total * UI.pps) + 'px';
   spacer.style.height = (RULER + (P.tracks.length + 2 + (P.master.av ? 1 : 0)) * TH) + 'px';
@@ -4194,6 +4214,7 @@ tl.addEventListener('pointerdown', e => {
       for (const { tr, c } of selected()) { const n = cloneClip(c); tr.clips.push(n); map.set(c.id, n.id); }
       UI.sel = new Set(map.values()); primary = findClip(map.get(h.c.id)).c;
     }
+    if (!UI.sel.has(primary.id)) { end(); UI.dirty = true; renderHeads(); renderInsp(); return; } // Ctrl+click took it out of the selection: nothing to drag
     const orig = new Map(selected().map(({ tr, c }) => [c.id, { start: c.start, len: c.len, offset: c.offset, lane: P.tracks.indexOf(tr) }]));
     D = { kind: h.zone, id: primary.id, orig, t0: xT(x), lane0: h.lane, moved: false, x0: x, y0: y };
     if (h.zone === 'loop') { UI.sel = new Set([h.c.id]); D.src = h.c; D.tr = h.tr; D.made = []; }
@@ -4578,12 +4599,20 @@ async function loadPiano() {
   })();
   return LIB.pianoPromise;
 }
-function onLibReady() { if (UI.tab === 'fx') renderInsp(); }
+function onLibReady() { if (UI.tab === 'fx') renderInsp(); if (T.playing) replan(); } // (notes planned before it was there are planned again)
+// an edit can wake up a track whose sounds are not in memory: a frozen piano track does not keep the piano loaded, so its
+// first notes after an edit stayed silent. Start loading as soon as the track plays by itself again, or its roll is opened
+let libKey = '';
+function libsWake() {
+  const k = P.tracks.filter(t => t.type === 'midi' && t.inst && t.inst.type === 'rec' && !(typeof frzRests === 'function' && frzRests(t))).map(t => { const p = t.inst.p; return [p.lib, p.font, p.bank, p.prog].join(':'); }).sort().join('|');
+  const miss = [...libsNeeded()].some(x => x === 'piano' ? LIB.pianoState === 'none' : !LIB.fonts.has(x.slice(5)));
+  if (k === libKey && !miss) return; libKey = k; if (k || miss) ensureLibs().then(() => { if (T.playing) replan(); });
+}
 // what a project needs before it can play/export
 // (all: also tracks that play a freeze; an export renders every track fresh, a frozen one plays its frozen copy)
 function libsNeeded(all) {
   const need = new Set();
-  for (const t of P.tracks) if (t.type === 'midi' && t.inst && t.inst.type === 'rec' && (all || !(typeof frzState === 'function' && frzState(t) === 'ok'))) need.add(t.inst.p.lib === 'piano' ? 'piano' : 'font:' + (t.inst.p.font || 'msg'));
+  for (const t of P.tracks) if (t.type === 'midi' && t.inst && t.inst.type === 'rec' && (all || !(typeof frzRests === 'function' && frzRests(t)) || (typeof R !== 'undefined' && R.open && R.tr === t))) need.add(t.inst.p.lib === 'piano' ? 'piano' : 'font:' + (t.inst.p.font || 'msg'));
   return need;
 }
 // load what the project uses, then decode the compressed (.sf3) samples of the instruments in use so playback is instant
@@ -4697,7 +4726,7 @@ function sfDecode(sf, s) {
   let e = sf.bufs.get(s); if (e) return e.p;
   e = {}; sf.bufs.set(s, e);
   decodeCtx = decodeCtx || new OfflineAudioContext(2, DEC_SR, DEC_SR);
-  e.p = decodeCtx.decodeAudioData(sf.ab.slice(sf.smpl[0] + s.start, sf.smpl[0] + s.end)).then(b => { e.buf = b; e.st = 0; e.comp = true; }).catch(err => { console.warn('sf3 sample', s.name, err); e.buf = null; });
+  e.p = decodeCtx.decodeAudioData(sf.ab.slice(sf.smpl[0] + s.start, sf.smpl[0] + s.end)).then(b => { e.buf = b; e.st = 0; e.comp = true; }).catch(err => { console.warn('sf3 sample', s.name, err); sf.bufs.delete(s); }); // (forgotten, so the next note tries again)
   return e.p;
 }
 async function sfPrepare(sf, bank, prog) {
@@ -5095,7 +5124,18 @@ function humanize(I, n, idx, cid) {
   }
   return [dt, dv];
 }
+// the first stretch of notes after pressing play (or at a loop's start), set by play() and pump()
+const HEAD = { at: null, chase: false };
+// sounds that keep sounding while a key is held: starting play in the middle of such a note plays the rest of it (as frozen
+// tracks and audio always did). Struck and plucked sounds are left out: hitting them again mid-note would add a note
+function holdsOn(I) {
+  if (I.type === 'synth') return I.p.sus >= 0.35;
+  if (I.type === 'gsmp') return true;
+  if (I.type !== 'rec' || I.p.lib !== 'sf2' || (I.p.font || 'msg') !== 'msg' || I.p.bank) return false;
+  const g = Number(I.p.prog); return (g >= 16 && g <= 23) || (g >= 40 && g <= 44) || (g >= 48 && g <= 54) || (g >= 56 && g <= 95);
+}
 function scheduleMidi(ctx, G, from, to, when, out) {
+  const head = HEAD.at != null && isLiveCtx(ctx) && Math.abs(from - HEAD.at) < 1e-9;
   for (const tr of P.tracks) {
     if (tr.type !== 'midi' || !tr.inst || tr.inst.type === 'vst') continue; // VST tracks play their rendered audio (vst.js)
     const t = G.tracks.get(tr.id); if (!t) continue;
@@ -5106,9 +5146,14 @@ function scheduleMidi(ctx, G, from, to, when, out) {
       const gf = tr.inst.type === 'synth' && tr.inst.p.glide > 0 ? glideFrom(notes, tr.inst.p.glM) : null;
       notes.forEach((n, idx) => {
         const [dt, dv] = humanize(tr.inst, n, idx, c.id);
-        const ts = cs + (n.t + dt) * bs - c.offset;
-        if (ts < cs - 1e-6 || ts >= ce - 1e-6 || ts < from - 1e-6 || ts >= to - 1e-6) return;
-        const dur = Math.min(n.d * bs, ce - ts);
+        // t0: where the note is written; ts: where it plays. ヒューマナイズ can move a note a little before the clip's first beat
+        // or before the point play starts from: it used to be dropped there (a kick on beat 1 stayed silent about half the
+        // time). Now it plays right at that edge
+        const t0 = cs + n.t * bs - c.offset; if (t0 < cs - 1e-6 || t0 >= ce - 1e-6) return;
+        let ts = clamp(t0 + dt * bs, cs, ce - 0.001);
+        if (ts < from - 1e-6 && head) { if (t0 >= from - 1e-6) ts = from; else if (HEAD.chase && holdsOn(tr.inst) && t0 + n.d * bs > from + 0.1) ts = from; }
+        if (ts < from - 1e-6 || ts >= to - 1e-6) return;
+        const dur = Math.min(n.d * bs - (ts > t0 && dt === 0 ? ts - t0 : 0), ce - ts);
         VOICE_BEND = t.bend || null; VOICE_FROM = gf && gf.get(n) || 0; VOICE_LFO = t.lfo || null;
         try { playNote(ctx, dest, tr, n.p, clamp((n.v + dv) * cg, 0.01, 1), when + (ts - from), dur, out); } finally { VOICE_BEND = null; VOICE_FROM = 0; VOICE_LFO = null; }
       });
@@ -5251,7 +5296,7 @@ function openRoll(tr, c) {
   const ps = c.notes.map(n => n.p), mid = ps.length ? (Math.max(...ps) + Math.min(...ps)) / 2 : (tr.inst && tr.inst.type === 'drums' ? 42 : 62);
   rsc.scrollTop = rowTop(mid) - R.rulerH - rsc.clientHeight / 2;
   rsc.scrollLeft = Math.max(0, c.offset / cbs(c) * R.ppb - 20);
-  R.dirty = true;
+  R.dirty = true; if (typeof libsWake === 'function') libsWake(); // you are about to edit it: have its sounds ready
 }
 function closeRoll() { R.open = false; rollEl.hidden = true; UI.dirty = true; }
 function rollClip() { const f = findClip(R.cid); return f && f.c.notes ? f : null; }
@@ -5455,6 +5500,7 @@ rsc.addEventListener('pointerdown', e => {
     if (gs.length > 1) { R.drag = { kind: 'vel', group: true, y0: y, abs: e.shiftKey, orig: new Map(gs.map(i => [i, c.notes[i].v])) }; velGroup(y); return; }
     R.drag = { kind: 'vel' }; velAt(x, y); return; }
   if (y < R.rulerH) { if (x > R.keyW) { const seek = px => setPos(Math.max(0, c.start + (rB(px) - c.offset / cbs(c)) * cbs(c))); seek(x); R.drag = { kind: 'seek', seek }; } return; }
+  for (const i of [...R.sel]) if (!c.notes[i]) R.sel.delete(i); // (an undo can leave picked notes that are gone)
   const h = rollHit(x, y);
   const pen = R.pen && !(e.ctrlKey || e.metaKey);
   if (h.i != null) {
@@ -5463,7 +5509,7 @@ rsc.addEventListener('pointerdown', e => {
     begin();
     if (e.altKey && !h.edge) { const add = [...R.sel].map(i => ({ ...c.notes[i] })); const base = c.notes.length; c.notes.push(...add); R.sel = new Set(add.map((_, k) => base + k)); }
     const anchor = [...R.sel].includes(h.i) ? (e.altKey && !h.edge ? null : h.i) : h.i;
-    R.drag = { kind: h.edge ? 'len' : 'move', x0: x, y0: y, b0: rB(x), p0: rP(y), orig: new Map([...R.sel].map(i => [i, { ...c.notes[i] }])), anchor: anchor ?? [...R.sel][0] };
+    R.drag = { kind: h.edge ? 'len' : 'move', x0: x, y0: y, b0: rB(x), p0: rP(y), orig: new Map([...R.sel].map(i => [i, { ...c.notes[i] }])), anchor: anchor ?? [...R.sel][0], n0: c.notes.length };
     const n = c.notes[h.i]; if (!h.edge) previewNote(tr, n.p, n.v, 0.25);
   } else if (!pen || e.shiftKey) {
     R.drag = { kind: 'band', x0: x, y0: y, add: e.shiftKey }; if (!e.shiftKey) R.sel.clear();
@@ -5473,7 +5519,7 @@ rsc.addEventListener('pointerdown', e => {
     begin(); c.notes.push({ p, t: b, d: R.len, v: R.lastVel || 0.8 }); R.sel = new Set([c.notes.length - 1]); R.lastAdd = { n: c.notes[c.notes.length - 1], at: performance.now() };
     const anchor = c.notes.length - 1, extra = R.chordMode && !rollDrums() ? stampChordPitches(p).filter(q => q !== p) : [];
     for (const q of extra) { c.notes.push({ p: q, t: b, d: R.len, v: R.lastVel || 0.8 }); R.sel.add(c.notes.length - 1); }
-    R.drag = { kind: 'len', b0: b, p0: p, orig: new Map([...R.sel].map(i => [i, { ...c.notes[i] }])), anchor, fresh: true };
+    R.drag = { kind: 'len', b0: b, p0: p, orig: new Map([...R.sel].map(i => [i, { ...c.notes[i] }])), anchor, fresh: true, n0: c.notes.length };
     for (const q of [p, ...extra]) previewNote(tr, q, R.lastVel || 0.8, 0.25);
   }
   R.dirty = true;
@@ -5506,13 +5552,13 @@ rsc.addEventListener('pointermove', e => {
   if (!D.moved && !D.fresh && D.x0 != null && Math.abs(x - D.x0) < 4 && Math.abs(y - D.y0) < 4) return; // a click selects; it never nudges or snaps the note
   D.moved = true;
   if (D.kind === 'move') {
-    const o = D.orig.get(D.anchor); let db = snap(o.t + rB(x) - D.b0) - o.t; const dp = rP(y) - D.p0;
+    const o = D.orig.get(D.anchor); if (!o || c.notes.length < D.n0) { R.drag = null; end({ live: true }); return; } let db = snap(o.t + rB(x) - D.b0) - o.t; const dp = rP(y) - D.p0;
     const minT = Math.min(...[...D.orig.values()].map(v => v.t)); if (minT + db < minB) db = minB - minT;
     const ap = D.orig.get(D.anchor).p, tp = dp && !free ? snapScale(ap + dp) - ap : dp; // the grabbed note lands in the key, the rest keep their intervals
     for (const [i, ov] of D.orig) { c.notes[i].t = ov.t + db; c.notes[i].p = clamp(ov.p + tp, 0, 127); }
     const np = c.notes[D.anchor].p; if (np !== D.lastP) { D.lastP = np; if (D.lastP !== undefined && dp !== 0) previewNote(tr, np, c.notes[D.anchor].v, 0.2); }
   } else if (D.kind === 'len') {
-    const o = D.orig.get(D.anchor); const end = snap(o.t + o.d + (rB(x) - (D.fresh ? D.b0 + R.len : D.b0)));
+    const o = D.orig.get(D.anchor); if (!o || c.notes.length < D.n0) { R.drag = null; end({ live: true }); return; } const end = snap(o.t + o.d + (rB(x) - (D.fresh ? D.b0 + R.len : D.b0)));
     const dd = Math.max(free ? 0.02 : R.grid, end - o.t) - o.d;
     for (const [i, ov] of D.orig) c.notes[i].d = Math.max(0.02, ov.d + dd);
   }
@@ -5523,6 +5569,7 @@ function rollUp() {
   if (D && D.kind === 'band' && R.band && f) { const b = R.band; f.c.notes.forEach((n, i) => { const nx = rX(n.t), ny = rY(n.p), nw = n.d * R.ppb; if (nx + nw > b.x0 && nx < b.x1 && ny + R.rowH > b.y0 && ny < b.y1) R.sel.add(i); }); R.band = null; }
   if (D && D.kind === 'len' && f && D.anchor != null) R.len = f.c.notes[D.anchor].d;
   if (D && (D.kind === 'move' || D.kind === 'len' || D.kind === 'vel') && f) { fitClip(f.c); end({ live: true }); }
+  else if (D && D.orig) end({ live: true }); // the clip went away during the drag
   R.dirty = true;
 }
 // right-click a note = delete it (right-drag across notes erases them)
@@ -8403,9 +8450,17 @@ function vstHeadSilent(b, notes) {
   return all > 0.05 && head < all * 0.08;
 }
 // background renderer: one clip at a time, newest edits first
+// A frozen track plays its copy: its clips are not rendered until something needs them (it is selected or edited, or an export
+// or a freeze asks: vstReady). They used to be rendered at every start of the app, for nothing
+const VST_WANT = new Set(); // { ids: track ids, or null = the whole song } while a render waits for them
+function vstWanted(tr) {
+  if (typeof frzRests !== 'function' || !frzRests(tr)) return true;
+  if (((typeof UI !== 'undefined' && UI.selTrack === tr.id) || (typeof R !== 'undefined' && R.open && R.tr === tr)) && frzState(tr) === 'ok') return true;
+  for (const w of VST_WANT) if (!w.ids || w.ids.has(tr.id)) return true; return false;
+}
 function vstMissing() {
   const out = [];
-  for (const tr of P.tracks) if (vstHasPlug(tr) && !rtOn(tr)) for (const c of tr.clips) if (c.notes && !c.mute) { const k = vstKey(tr, c); if (!VST.bufs.has(k) && !VST.pending.has(k)) out.push({ tr, c, k }); }
+  for (const tr of P.tracks) if (vstHasPlug(tr) && !rtOn(tr) && vstWanted(tr)) for (const c of tr.clips) if (c.notes && !c.mute) { const k = vstKey(tr, c); if (!VST.bufs.has(k) && !VST.pending.has(k)) out.push({ tr, c, k }); }
   return out;
 }
 async function vstWork() {
@@ -8424,7 +8479,12 @@ async function vstWork() {
 let vstT = null;
 function vstKick() { clearTimeout(vstT); vstT = setTimeout(vstWork, 250); }
 setInterval(() => { if (vstOk() && P.tracks.some(vstHasPlug) && vstMissing().length) vstKick(); }, 700);
-async function vstReady() { if (!vstOk() || !P.tracks.some(t => vstHasPlug(t) && !rtOn(t))) return; for (let i = 0; i < 600 && (vstMissing().length || VST.running); i++) { vstWork(); await new Promise(r => setTimeout(r, 200)); } }
+// every clip an offline render needs is there (toMaster: the render's own tracks, for a freeze: only those)
+async function vstReady(toMaster) {
+  if (!vstOk() || !P.tracks.some(t => vstHasPlug(t) && !rtOn(t))) return;
+  const only = typeof frzOnlyOf === 'function' && frzOnlyOf(toMaster), w = { ids: only ? new Set(only.keys()) : null }; VST_WANT.add(w);
+  try { for (let i = 0; i < 600 && (vstMissing().length || VST.running); i++) { vstWork(); await new Promise(r => setTimeout(r, 200)); } } finally { VST_WANT.delete(w); }
+}
 
 // playback: each rendered clip plays once per pass, from wherever the pass starts
 const VST_STARTED = new Map(), VST_OFF = new WeakMap();
@@ -8441,12 +8501,12 @@ function scheduleVst(ctx, G, from, to, when, out) {
       // or each later window added another copy of the whole rest of the clip on top (louder and louder, and slow)
       else { let s = VST_OFF.get(ctx); if (!s) VST_OFF.set(ctx, s = new Set()); if (s.has(c.id)) continue; s.add(c.id); }
       const src = ctx.createBufferSource(), g = gn(ctx, db2g(tr.inst.p.vol || 0)); src.buffer = b; chain(src, g, clipOut(ctx, c, t.inp));
-      const off = Math.max(0, from - cs); src.start(when + Math.max(0, cs - from), off); if (out) track(out, src);
+      const off = Math.max(0, from - cs); src.start(when + Math.max(0, cs - from), off); src._clip = 1; if (out) track(out, src);
     }
   }
 }
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { _sa(ctx, G, from, to, when, out); scheduleVst(ctx, G, from, to, when, out); }; }
-{ const _ro = renderOffline; renderOffline = async function (o) { await vstReady(); return _ro(o); }; }
+{ const _ro = renderOffline; renderOffline = async function (o) { await vstReady(o && o.toMaster); return _ro(o); }; }
 { const _st = stopSources; stopSources = function (at) { VST_STARTED.clear(); return _st(at); }; }
 
 // playing the keyboard / preview: the note is rendered on the spot (a short delay)
@@ -8593,6 +8653,7 @@ async function vstEnsure(id, p) {
   while (VST_OPENING.has(id)) await VST_OPENING.get(id).catch(() => {});
   const o = VST.open.get(id);
   if (o && o.cid === p.cid && o.state === (p.state || '')) return true;
+  if (VST.barred && VST.barred(p)) { VST.errs.set(id, '何度も落ちたので止めています（UIDAWを開き直すとまた試せます）'); return false; }
   const job = vstOpenNow(id, p, o); VST_OPENING.set(id, job);
   try { return await job; } finally { if (VST_OPENING.get(id) === job) VST_OPENING.delete(id); }
 }
@@ -8621,6 +8682,9 @@ function vstIdleClose() {
     const t = vstOwner(id); if (!t || typeof frzState !== 'function' || frzState(t) !== 'ok' || missing.some(m => m.tr === t)) continue;
     VST.open.delete(id); RT.ready.delete(id); VST_BASE.delete(id); vstCall({ op: 'close', id });
   }
+  // the clip renders a frozen track was made from: made again when it is edited (its old copy plays meanwhile, frzHold)
+  for (const t of P.tracks) if (vstHasPlug(t) && !rtOn(t) && !vstWanted(t) && !VST.open.has(t.id) && now - (VST_USED.get(t.id) || 0) >= VST_IDLE_MS)
+    for (const c of t.clips) if (c.notes) { const k = vstKey(t, c); const b = VST.bufs.get(k); if (b && b !== 'empty') VST.bufs.delete(k); }
 }
 setInterval(() => { try { vstIdleClose(); } catch (e) { console.error(e); } }, 30000);
 // the selected track's plug-in is opened ahead, so playing the keyboard on a frozen track sounds right away
@@ -8629,6 +8693,13 @@ setInterval(() => {
   const t = P.tracks.find(x => x.id === UI.selTrack);
   if (t && vstHasPlug(t) && !VST.open.has(t.id) && !VST_OPENING.has(t.id)) vstEnsure(t.id, t.inst.p).catch(() => {});
 }, 1000);
+// called by the app's shell (main.js) when the helper process crashed: bad = plug-in files it does not open any more
+function vstHostGone(o) {
+  RT.ready.clear(); VST_BASE.clear();
+  const barred = p => o.all || o.bad.includes(p && p.path);
+  for (const id of [...VST.open.keys()]) { const t = vstOwner(id), f = id.startsWith('f-') && allFx().find(x => 'f-' + x.id === id), p = f ? f.p : t && t.inst && t.inst.p; if (barred(p)) { VST.open.delete(id); VST.editing.delete(id); } }
+  VST.barred = barred; if (o.news && typeof syncGraph === 'function') syncGraph();
+}
 async function rtStart(s) {
   if (s.starting) return s.starting;
   s.starting = (async () => {
@@ -8781,7 +8852,7 @@ function rtLatency(ctx) { // frames the whole mix is late by
 // add no latency). This used to count them anyway, so every frozen track with a VST effect came out one block (23 ms)
 // early against the rest of the mix
 function rtLatencyFor(probe, toMaster) {
-  const v = (typeof FRZ_BYPASS !== 'undefined' && FRZ_BYPASS) || typeof frzView !== 'function' ? null : frzView(null, frzOnlyOf(toMaster));
+  const v = (typeof FRZ_BYPASS !== 'undefined' && FRZ_BYPASS) || typeof frzView !== 'function' ? null : frzView(probe, frzOnlyOf(toMaster)) /* the same choice the offline graph makes */;
   return typeof frzWithV === 'function' ? frzWithV(v, () => rtLatency(probe)) : rtLatency(probe);
 }
 // the graph is rebuilt when a track switches between real time and pre-rendered
@@ -8822,8 +8893,10 @@ function scheduleVstRt(ctx, G, from, to, when) {
     for (const c of tr.clips) {
       if (!c.notes || c.mute) continue;
       for (const [t, d, p, v] of vstNotes(tr, c)) {
-        const st = c.start + t; if (st < from - 1e-9 || st >= to - 1e-9) continue;
-        const fr = (when + (st - from)) * sr; rtNote(s, fr, 1, p, v); rtNote(s, fr + d * sr, 0, p, 0);
+        let st = c.start + t, len = d;
+        if (st < from - 1e-9 && HEAD.chase && HEAD.at != null && isLiveCtx(ctx) && Math.abs(from - HEAD.at) < 1e-9 && st + d > from + 0.1) { len = st + d - from; st = from; } // play started inside a held note
+        if (st < from - 1e-9 || st >= to - 1e-9) continue;
+        const fr = (when + (st - from)) * sr; rtNote(s, fr, 1, p, v); rtNote(s, fr + len * sr, 0, p, 0);
       }
     }
   }
@@ -8851,8 +8924,8 @@ setInterval(() => {
   }
   rtHealth();
   // instances whose track or effect is gone
-  const keys = new Set([...P.tracks.filter(t => rtOn(t) && !(typeof frzState === 'function' && frzState(t) === 'ok')).map(t => 'L:' + t.id), // a frozen track plays its copy: let its plug-in rest
-    ...allFx().filter(f => f.type === 'vst' && !(typeof frzState === 'function' && P.tracks.some(t => t.fx.includes(f) && frzState(t) === 'ok'))).map(f => 'L:' + f.id)]);
+  const keys = new Set([...P.tracks.filter(t => rtOn(t) && !(typeof frzRests === 'function' && frzRests(t))).map(t => 'L:' + t.id), // a frozen track plays its copy: let its plug-in rest
+    ...allFx().filter(f => f.type === 'vst' && !(typeof frzState === 'function' && P.tracks.some(t => t.fx.includes(f) && frzRests(t)))).map(f => 'L:' + f.id)]);
   for (const s of [...RT.streams.values()]) if (!s.offline && !keys.has(s.key)) {
     rtDrop(s); RT.ready.delete(s.id);
     // a track switched to 音声に固める: keep what was set in the plug-in window (e.g. VOGUE's Instrument mode lives only in its saved state)
@@ -8893,7 +8966,7 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
 // ---- export: the offline context stops after each block until the helper has answered it
 { const _ro = renderOffline; renderOffline = async function (o) {
   if (!rtNeeded()) return _ro(o);
-  await vstReady();
+  await vstReady(o.toMaster);
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   await ensureLibs(true); await ensureDerivedAll();
   const probe = { sampleRate: sr }, latF = rtLatencyFor(probe, toMaster);
@@ -10783,12 +10856,66 @@ function frzSig(tr) {
   const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
   // a VST's state can be ~550k chars: sign it by its (memoized) hash
   // 'f2': freezes made before the FRZ_VIEWS fix may hold other tracks too, so they are made again once
-  return JSON.stringify(['f2', o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
+  // 'h1': ヒューマナイズ on a drum/pad track: freezes made before notes at a clip's start stopped getting lost are made again
+  const hum = tr.inst && (tr.inst.type === 'drums' || tr.inst.type === 'pads') && tr.inst.p.hum > 0;
+  return JSON.stringify([hum ? 'f2h1' : 'f2', o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
 }
-function frzState(tr) { // 'off' | 'ok' | 'stale' | 'busy'
+// Comparing a track with its freeze means writing the whole track out as JSON, and that ran for every track on every
+// scheduling pass (20 times a second), in the plug-in timers and in every header redraw: about a third of all the page's work with a
+// mostly frozen song. The answer is now kept until something is edited: every edit starts and ends with begin()/end(), and
+// undo, loading and syncGraph() count too (frzTouch). During a drag the last answer stays, so a frozen track keeps playing its
+// copy until the drag is done. As a safety net an answer is at most FRZ_TTL old
+let FRZ_EP = 0; const FRZ_TTL = 1500, FRZ_ST = new WeakMap(), frzTouch = () => { FRZ_EP++; };
+// A song that was just opened: these frozen tracks still wait for their stored copy. Until 2026-12-26 they counted as "not frozen"
+// for those seconds, so every plug-in of the song was opened and its notes rendered, only to be closed again a moment later (on
+// ui's PC 14 plug-ins, ~2 GB at the peak; Kontakt, Virtual Pianist and its UJAM helpers never left). Now they wait, silent
+const FRZ_LOAD = new Set();
+// a frozen track that needs nothing of its own now: it plays its copy, or is about to get it
+const frzRests = tr => { const s = frzState(tr); return s === 'ok' || s === 'load'; };
+function frzState(tr) { // 'off' | 'ok' | 'stale' | 'busy' | 'load' (its copy is being read)
   if (!tr.frz) return 'off'; if (FRZ_JOB.has(tr.id)) return 'busy';
-  const f = FRZ.get(tr.id); return f && f.sig === frzSig(tr) ? 'ok' : 'stale';
+  const f = FRZ.get(tr.id); if (!f) return FRZ_LOAD.has(tr.id) ? 'load' : 'stale';
+  const now = performance.now(), m = FRZ_ST.get(tr);
+  if (m && m.f === f && m.ep === FRZ_EP && (H.pend != null || now - m.at < FRZ_TTL)) return m.r;
+  // right after an edit the undo step just taken tells which tracks changed: its entry of an unchanged track is the same object
+  const e = FRZ_HIST && FRZ_HIST.get(tr.id), h = FRZ_HIST && hLast.h;
+  if (e && m && m.f === f && m.e === e && m.h === h) { m.ep = FRZ_EP; m.at = now; return m.r; }
+  const r = f.sig === frzSig(tr) ? 'ok' : 'stale'; FRZ_ST.set(tr, { f, ep: FRZ_EP, at: now, r, e, h }); return r;
 }
+// An edited frozen track plays live again, but what it needs may not be there yet: the piano or a SoundFont not in memory, a
+// plug-in that was closed while its track was frozen (opening VOGUE takes seconds). The track was silent until then, and with a
+// SoundFont nothing even loaded it. Now loading starts at the edit and the old copy keeps playing until the track can sound
+const FRZ_HOLD = new Map(); // track id -> { at, done }
+function frzNeeds(tr) { // what is missing for tr to play live, as functions that get it (each may answer with a promise)
+  const I = tr.inst, out = [];
+  if (tr.type === 'midi' && I && I.type === 'rec') {
+    if (I.p.lib === 'piano') { if (LIB.pianoState !== 'ready' && LIB.pianoState !== 'error') out.push(() => ensureLibs()); }
+    else { const F = LIB.fonts.get(I.p.font || 'msg'), sf = F && F.sf; if (!F || F.state === 'loading' || (sf && sfRegions(sf, recBank(I.p), Number(I.p.prog)).some(r => (r.s.type & 0x10) && !(sf.bufs.get(r.s) || {}).buf))) out.push(() => ensureLibs()); }
+  }
+  if (typeof vstOk === 'function' && vstOk()) {
+    if (tr.type === 'midi' && vstHasPlug(tr)) { if (rtOn(tr)) { if (!VST.open.has(tr.id)) out.push(() => vstEnsure(tr.id, I.p)); } else if (vstMissing().some(m => m.tr === tr) || [...VST.pending].some(k => String(k).endsWith(':' + tr.id))) out.push(() => vstKick()); }
+    for (const f of tr.fx) if (vstFxOn(f) && !VST.open.has('f-' + f.id)) out.push(() => vstEnsure('f-' + f.id, f.p));
+  }
+  return out;
+}
+function frzPlays(tr) { // does the live graph play tr's frozen copy?
+  const s = frzState(tr); if (s === 'ok' || s === 'load') { FRZ_HOLD.delete(tr.id); return true; }
+  if (s === 'off' || !FRZ.has(tr.id)) { FRZ_HOLD.delete(tr.id); return false; }
+  let h = FRZ_HOLD.get(tr.id); if (h && h.done) return false;
+  const need = frzNeeds(tr); if (!h) FRZ_HOLD.set(tr.id, h = { at: performance.now(), done: false });
+  if (!need.length || performance.now() - h.at > 30000) { h.done = true; return false; } // (ready, or it does not come: play it as it is)
+  if (!h.asked) { h.asked = 1; Promise.all(need.map(fn => Promise.resolve().then(fn).catch(() => {}))).then(() => setTimeout(frzWatch, 0)); }
+  return true;
+}
+let FRZ_HIST = null, frzInEnd = false; // only inside end(): there the step in hLast was taken a moment ago
+{ const _c = changed; changed = function () { FRZ_HIST = frzInEnd && hLast ? new Map(hLast.t.map((e, i) => [hLast.id[i], e])) : null; try { return _c.apply(this, arguments); } finally { FRZ_HIST = null; } }; }
+{ const _e = end; end = function () { frzTouch(); frzInEnd = true; try { return _e.apply(this, arguments); } finally { frzInEnd = false; } }; }
+{ const _a = afterLoad; afterLoad = function (keepSel) {
+  frzTouch(); FRZ_LOAD.clear();
+  if (!keepSel && typeof indexedDB !== 'undefined') { for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id)) FRZ_LOAD.add(t.id); if (FRZ_LOAD.size) frzRefillSoon(60); }
+  return _a.apply(this, arguments);
+}; }
+{ const _s = syncGraph; syncGraph = function () { frzTouch(); return _s.apply(this, arguments); }; }
 function frzStandIn(tr, f) {
   const auto = {}; if (tr.auto) { if (tr.auto.vol) auto.vol = tr.auto.vol; if (tr.auto.pan) auto.pan = tr.auto.pan; }
   const clip = (id, buf, start, len) => {
@@ -10797,7 +10924,7 @@ function frzStandIn(tr, f) {
   };
   // a freeze with long stretches of exact silence is kept as the pieces that sound (frzSplit): one clip per piece,
   // each starting on the very sample frame it had in the whole render
-  const clips = f.segs ? f.segs.map((s, i) => clip('frz:' + tr.id + ':' + i, s.buf, f.from + s.a / s.buf.sampleRate, Math.min(s.buf.length, f.len * s.buf.sampleRate - s.a) / s.buf.sampleRate)).filter(c => c.len > 0)
+  const clips = !f ? [] : f.segs ? f.segs.map((s, i) => clip('frz:' + tr.id + ':' + i, s.buf, f.from + s.a / s.buf.sampleRate, Math.min(s.buf.length, f.len * s.buf.sampleRate - s.a) / s.buf.sampleRate)).filter(c => c.len > 0)
     : [clip('frz:' + tr.id, f.buf, f.from, f.len)];
   return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto, clips };
 }
@@ -10812,11 +10939,14 @@ const FRZ_GAP = 1.0, FRZ_PAD = 8;
 function frzSplit(buf, len) {
   const sr = buf.sampleRate, n = Math.min(buf.length, Math.ceil(len * sr) + FRZ_PAD), gap = Math.round(FRZ_GAP * sr), chs = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chs.push(buf.getChannelData(c));
-  const cuts = []; let z0 = -1;
-  for (let i = 0; i <= n; i++) {
-    let zero = i < n; if (zero) for (const d of chs) if (d[i] !== 0) { zero = false; break; }
-    if (zero) { if (z0 < 0) z0 = i; continue; }
-    if (z0 >= 0) { const a = z0 === 0 ? 0 : z0 + FRZ_PAD, b = i === n ? n : i - FRZ_PAD; if (b - a >= gap) cuts.push([a, b]); z0 = -1; }
+  // every run of zeros that is long enough covers a multiple of `gap`: look only there and widen from it (reading all
+  // ~11 million samples of a freeze held the screen up)
+  const cuts = [], zero = i => { for (const d of chs) if (d[i] !== 0) return false; return true; };
+  for (let p = 0; p < n; p += gap) {
+    if (!zero(p)) continue;
+    let z0 = p, z1 = p + 1; while (z0 > 0 && zero(z0 - 1)) z0--; while (z1 < n && zero(z1)) z1++;
+    const a = z0 === 0 ? 0 : z0 + FRZ_PAD, b = z1 === n ? n : z1 - FRZ_PAD; if (b - a >= gap) cuts.push([a, b]);
+    while (p + gap < z1) p += gap;
   }
   if (!cuts.length) return null;
   const segs = []; let at = 0;
@@ -10840,12 +10970,12 @@ function frzInstall(id, f, kept) {
 let FRZ_BYPASS = false; // an export: every track is rendered fresh, never from a frozen copy
 function frzView(ctx, only) {
   if (FRZ_BYPASS && !only && ctx && ((typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) || natWaCtx(ctx))) return null;
-  let any = !!only; if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
+  let any = !!only || FRZ_LOAD.size > 0; if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
   if (!any) return null;
   const out = [];
   for (const t of P.tracks) {
     if (only) { if (only.has(t.id)) out.push(only.get(t.id)); continue; }
-    out.push(frzState(t) === 'ok' && frzUsable(ctx, FRZ.get(t.id)) ? frzStandIn(t, FRZ.get(t.id)) : t);
+    out.push((!only && (ctx == null || ctx === ac) ? frzPlays(t) : frzState(t) === 'ok') && frzUsable(ctx, FRZ.get(t.id)) ? frzStandIn(t, FRZ.get(t.id)) : t);
   }
   return out;
 }
@@ -10857,11 +10987,33 @@ function frzWith(ctx, fn) { return frzWithV(frzView(ctx), fn); }
   // a freeze is the track before the master: the master fader is applied again when the frozen copy plays
   // (it used to be baked in as well, so with the master at -1 dB a frozen track came out 1 dB quieter)
   if (G && only) { G.frzOnly = only; G.master.fader.gain.value = 1; }
+  if (G && opt && opt.live) G.frzIds = new Set(v ? v.filter((t, i) => t !== P.tracks[i]).map(t => t.id) : []);
   return G;
 }; }
-{ const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWithV(frzView(ctx, G && G.frzOnly), () => _sa(ctx, G, from, to, when, out)); }; }
-{ const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzState(t)[0]).join(''); }; }
+// The live graph is built for a certain set of frozen tracks (G.frzIds): a frozen one has no effects and no live plug-in in
+// it. Notes are planned for that same set, never for what frzState says right now: a track whose settings changed without a
+// new graph (a drag still going on, a plug-in reporting a new state) used to send its notes into a graph that had no
+// instrument for them, and stayed silent. When the two differ for longer, the graph is built again (frzWatch)
+function frzLiveView(ctx, G) {
+  if (!G.frzIds.size) return null;
+  return P.tracks.map(t => { const f = G.frzIds.has(t.id) && FRZ.get(t.id); return (f && frzUsable(ctx, f)) || (!f && G.frzIds.has(t.id) && FRZ_LOAD.has(t.id)) ? frzStandIn(t, f) : t; });
+}
+{ const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWithV(G && G.frzIds ? frzLiveView(ctx, G) : frzView(ctx, G && G.frzOnly), () => _sa(ctx, G, from, to, when, out)); }; }
+{ const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzPlays(t) ? (FRZ.has(t.id) ? 'o' : 'w') : '-').join(''); }; }
+function frzWatch() {
+  if (!LG || !LG.frzIds || !(T.playing || FRZ_HOLD.size)) return;
+  if (H.pend != null) { // a knob of a frozen track is being turned: let the track play live so the change is heard (not for drags of clips and notes)
+    if (D || AD || (typeof R !== 'undefined' && R.drag)) return;
+    const t = P.tracks.find(x => x.id === UI.selTrack), f = t && LG.frzIds.has(t.id) && !FRZ_JOB.has(t.id) && FRZ.get(t.id);
+    if (f && f.sig !== frzSig(t)) syncGraph();
+    return;
+  }
+  if (P.tracks.some(t => frzPlays(t) !== LG.frzIds.has(t.id) && (LG.frzIds.has(t.id) || frzUsable(ac, FRZ.get(t.id))))) syncGraph();
+}
+setInterval(frzWatch, 500);
 
+// finishing a freeze is several passes over the whole recording: let the screen draw between them
+const frzBreath = () => new Promise(r => setTimeout(r, 0));
 async function freezeTrack(tr, { quiet = false } = {}) {
   if (!tr || tr.type === 'bus' || tr.type === 'lyric') return;
   const clips = tr.clips.filter(c => !c.mute); if (!clips.length) { if (!quiet) toast('このトラックにはクリップがありません'); return; }
@@ -10884,7 +11036,7 @@ async function freezeTrack(tr, { quiet = false } = {}) {
       buf = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
       // sample-streaming plug-ins (Virtual Pianist VOGUE) can cut held notes short when the PC was busy while rendering:
       // check the freeze itself, and make it again (with fresh plug-in renders) while that finds fewer cuts
-      const vn = frzVstNotes(tr, from);
+      const vn = frzVstNotes(tr, from); await frzBreath();
       if (vn) for (let k = 0, cuts = vstVoiceCuts(buf, vn); cuts.length && k < 2; k++) {
         console.warn('freeze: held notes cut short at', cuts.map(t => (from + t).toFixed(2)).join(', '), 's, rendering again', tr.name);
         for (const c of tr.clips) if (c.notes) { const vk = vstKey(tr, c); VST.bufs.delete(vk); VST.retry.set(vk, 1); }
@@ -10894,11 +11046,11 @@ async function freezeTrack(tr, { quiet = false } = {}) {
         buf = b2; cuts = c2; if (!quiet) toast(`「${tr.name}」の音切れを見つけたので、フリーズを作り直しました`, 4000);
       }
     } finally { FRZ_VIEWS.delete(key); }
-    let end = buf.length; const th = db2g(-90);
+    await frzBreath(); let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
     const kept = frzKeep(tr.id, { buf, from, len, sig }); // (copies the samples before anything can let go of them)
-    frzInstall(tr.id, { buf, from, len, sig }, kept);
+    await frzBreath(); frzInstall(tr.id, { buf, from, len, sig }, kept);
     return true;
   })();
   FRZ_JOB.set(tr.id, job);
@@ -10952,16 +11104,22 @@ function freezeMenuItems(tr) {
 }
 // tracks saved as frozen come back without their audio: render them again in the background, one at a time
 let frzRefill = null;
-function frzRefillSoon() {
+function frzRefillSoon(ms = 1500) {
   if (frzRefill) return;
   frzRefill = setTimeout(async () => {
     try {
       ensureAC(); let got = 0;
-      for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id) && await frzLoad(t)) got++;
-      if (got) { syncGraph(); renderHeads(); UI.dirty = true; }
+      const S = P.tracks, id0 = [...FRZ_LOAD];
+      for (const t of S) {
+        if (P.tracks !== S && !P.tracks.some(x => x.id === t.id)) continue; // another song was opened meanwhile
+        if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id) && await frzLoad(t)) { got++; if (T.playing && FRZ_LOAD.delete(t.id)) syncGraph(); } // while it plays, each one comes in as soon as it is there
+        FRZ_LOAD.delete(t.id); frzTouch();
+      }
+      for (const id of id0) FRZ_LOAD.delete(id);
+      if (got || id0.length) { syncGraph(); renderHeads(); UI.dirty = true; }
       for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id)) await freezeTrack(t, { quiet: true });
-    } finally { frzRefill = null; }
-  }, 1500);
+    } finally { frzRefill = null; if (FRZ_LOAD.size) frzRefillSoon(60); }
+  }, ms);
 }
 // a badge on frozen track headers
 { const _rh = renderHeads; renderHeads = function () {
@@ -10971,9 +11129,9 @@ function frzRefillSoon() {
     if (!tr.frz) continue; if (!FRZ.has(tr.id) && !FRZ_JOB.has(tr.id)) need = true;
     const h = headList.querySelector(`.th[data-id="${tr.id}"] .r1`); if (!h) continue;
     const s = frzState(tr), b = document.createElement('span'); b.className = 'frzb ' + s;
-    b.textContent = s === 'busy' ? '❄…' : s === 'stale' ? '❄!' : '❄';
+    b.textContent = s === 'busy' || s === 'load' ? '❄…' : s === 'stale' ? '❄!' : '❄';
     b.title = s === 'ok' ? 'フリーズ中：あらかじめ固めた音で鳴らしています（軽い）。右クリックで解除'
-      : s === 'busy' ? 'フリーズの準備中…' : '編集したので今はふつうに鳴らしています。右クリック →「フリーズし直す」';
+      : s === 'busy' || s === 'load' ? 'フリーズの準備中…' : '編集したので今はふつうに鳴らしています。右クリック →「フリーズし直す」';
     if (s === 'stale') b.onclick = e => { e.stopPropagation(); freezeTrack(tr); };
     const nm = h.querySelector('.nm'); h.insertBefore(b, nm);
   }
@@ -11032,8 +11190,10 @@ function replan() {
   if (!T.playing || !ac || !LG) return;
   const cut = ac.currentTime + 0.04, songT = cut - T.passCtx, lo = T.loop ? Math.min(T.la, T.from) : T.from;
   // the planned range has already wrapped into the next loop pass (or something odd): restart from here instead
-  // VST notes already sent to the plugin cannot be taken back, so those songs restart from here as before
-  if (!(songT >= lo - 1e-6 && songT <= T.done + 1e-6) || P.tracks.some(t => t.inst && t.inst.type === 'vst')) { UI.pos = curPos(); play(); return; }
+  // VST notes already sent to a plug-in that plays live cannot be taken back, so then it restarts from here as before. A frozen
+  // or pre-rendered VST track is only audio: it does not need that (any song with a VST in it used to skip on every edit)
+  if (!(songT >= lo - 1e-6 && songT <= T.done + 1e-6) || (LG.vstInst && LG.vstInst.size)) { UI.pos = curPos(); play(); return; }
+  if (typeof VST_STARTED !== 'undefined') VST_STARTED.clear(); // rendered VST clips stop at the cut and go on from there (they may have a new render)
   const keep = [];
   for (const s of T.srcs) {
     const t = s._gdT != null ? s._gdT : 0;
@@ -12283,6 +12443,7 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     this._finB = new FinalizationRegistry(id => this._gcq(['bx', id]));
     this._finC = new FinalizationRegistry(id => this._gcq(['cx', id]));
     this.fl = { n: 0, ms: 0, maxMs: 0, mb: 0, ops: 0 }; this._lane = Promise.resolve(); this._pre = new Map(); this._need = [];
+    this._ow = []; this.lead = 0.05; try { this.lead = clamp(Number(localStorage.getItem('gdaw:lead')) || 0.05, 0.05, 0.6); } catch (e) {}
   }
   _gcq(o) { this._gc.push(o); if (this._gc.length > 200) this._gcFlush(); else if (!this._gcT) this._gcT = setTimeout(() => this._gcFlush(), 1000); }
   _gcFlush() { clearTimeout(this._gcT); this._gcT = null; if (!this._gc.length) return; const by = { gc: [], bx: [], cx: [] }; for (const [k, id] of this._gc.splice(0)) by[k].push(id); for (const k in by) if (by[k].length) this._op([k, ...by[k]]); }
@@ -12320,7 +12481,26 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
   // currentTime (a note, a fade, a declick ramp) reach the engine before they are due instead of landing in its past
   get currentTime() { const t = this._t0 + (performance.now() - this._p0) / 1000 + LIVE_AHEAD; return this._last = Math.max(this._last, t); }
   set currentTime(v) {} // RecCtx's constructor sets it; the engine's clock rules
-  clock(t) { this._t0 = t; this._p0 = performance.now(); } // the engine's time, from eng ltime
+  // the engine's time, from eng ltime. An answer that was held up (a busy page or helper) carries an old time, and taking it
+  // as it was set the clock back: notes were then planned too late for the engine. The answer of the last 2 s with the
+  // least delay counts; an engine clock that stopped or jumped starts over
+  clock(t) {
+    const now = performance.now(), o = t - now / 1000, w = this._ow, L = w[w.length - 1], O = w.find(x => now - x.at < 1500 && now - x.at > 800);
+    if ((L && t < L.t) || (O && t - O.t < (now - O.at) / 1000 * 0.5)) w.length = 0;
+    w.push({ o, t, at: now }); if (w.length > 20) w.shift();
+    this._t0 = Math.max(...w.map(x => x.o)) + now / 1000; this._p0 = now;
+  }
+  // how long the first second of a playback takes to reach the engine: when that is longer than the head start the page's
+  // clock has, the first notes came late, and a drum hit that comes late is over before it is heard. The next play waits as
+  // long as this one needed (never less than 50 ms); it shrinks again when the PC keeps up
+  leadCheck() {
+    const p = performance.now(), n = this._leadN = (this._leadN || 0) + 1;
+    Promise.resolve(this.flush()).then(() => {
+      if (n !== this._leadN) return; const ms = performance.now() - p, want = clamp(ms / 1000 - LIVE_AHEAD + 0.07, 0.05, 0.6);
+      this.lead = Math.max(want, 0.05, this.lead - 0.03); this.fl.play = Math.round(ms); this.fl.lead = +this.lead.toFixed(3);
+      try { localStorage.setItem('gdaw:lead', this.lead.toFixed(3)); } catch (e) {}
+    }, () => {});
+  }
   _op(o) { this._q.push(o); if (!this._sched) { this._sched = true; queueMicrotask(() => { this._sched = false; this.flush(); }); } }
   _buf(b) { let id = this._bw.get(b); if (!id) { id = ++this._nb; this._bw.set(b, id); this._finB.register(b, id); this._newB.push([id, b]); } else if (this._pre.has(id)) this._need.push(this._pre.get(id)); return id; }
   // big buffers (freezes, rendered VST tracks, audio files) go over as soon as they exist, on their own lane, so the
@@ -12408,8 +12588,18 @@ async function nl2Go(c, send) {
   const lv = await send('live', [c.sampleRate]); if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; return; }
   c._go();
   try { for (const f of FRZ.values()) for (const b of frzBufs(f)) c.preload(b); } catch (e) {}
-  const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
+  const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && !r.ok && /no live graph/.test(r.error || '')) { nl2Recover(c, send); return; } if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
   poll();
+}
+// the helper crashed and was started again: it has neither the sound card nor the graph, and everything stayed silent until the
+// app was opened again. Give it both back (freezes are read from this PC's storage). Slower each time it happens
+async function nl2Recover(c, send) {
+  const n = NL2.rec = (NL2.rec || 0) + 1; if (T.playing) pause();
+  await new Promise(r => setTimeout(r, Math.min(20000, 1000 * n)));
+  if (NL2.ctx !== c) return;
+  const o = await send('out'); if (NL2.ctx !== c) return;
+  if (!o || !o.ok) { if (n < 10) nl2Recover(c, send); else NL2.err = (o && o.error) || 'no output'; return; }
+  nl2Restart(c.sampleRate, o.o && o.o.lat); toast('音の係が落ちたので、つなぎ直しました', 5000);
 }
 // a new, empty live context at the sound card's rate (first start, or an output that runs at another rate): the song's
 // graph is built again on it
@@ -12452,7 +12642,7 @@ function natWaFiles(rc) { // planar float32 of every buffer and curve the graph 
 async function natWaRender(o) {
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   const t0 = performance.now();
-  if (typeof vstReady === 'function') await vstReady();
+  if (typeof vstReady === 'function') await vstReady(toMaster);
   if (typeof tstUsed === 'function' && tstUsed() && typeof tstLoad === 'function') await tstLoad();
   await ensureLibs(true); await ensureDerivedAll();
   const vst = typeof rtNeeded === 'function' && rtNeeded();
@@ -12702,8 +12892,8 @@ const FOLLOW = { off: false, own: null, btn: null };
   tl.addEventListener('scroll', () => { if (!T.playing || REC.on) return; const x = tl.scrollLeft; if (FOLLOW.own != null && Math.abs(x - FOLLOW.own) < 2) return; const px = curPos() * UI.pps; if (px < x || px > x + W) FOLLOW.off = true; });
 }
 function followOn() { FOLLOW.off = false; FOLLOW.btn.hidden = true; }
-function followTick(pos) { // called every frame while playing
-  const x = pos * UI.pps, L = tl.scrollLeft, inView = x >= L && x <= L + W * 0.92;
+function followTick(pos, L = tl.scrollLeft) { // called every frame while playing
+  const x = pos * UI.pps, inView = x >= L && x <= L + W * 0.92;
   if (inView) FOLLOW.off = false;
   else if (!FOLLOW.off) { tl.scrollLeft = Math.max(0, x - W * 0.08); FOLLOW.own = tl.scrollLeft; }
   if (FOLLOW.btn.hidden === FOLLOW.off) FOLLOW.btn.hidden = !FOLLOW.off;
@@ -12754,6 +12944,28 @@ setInterval(() => {
 
 /* 6. long track names end in … and show in full on hover */
 { const _r = renderHeads; renderHeads = function () { _r.apply(this, arguments); for (const n of headList.querySelectorAll('input.nm')) n.title = n.value; }; }
+
+/* 6. headers are only made again when something they show changed (moving a note or a clip used to rebuild all of them) */
+let headsK = null, headsRef = [];
+function headsKey() {
+  if (P.master.av || P.tracks.some(t => t.av)) return null; // an open automation lane lists every knob: always redraw
+  const has = a => Object.keys(a || {}).filter(k => a[k] && a[k].length).join();
+  return JSON.stringify([UI.selTrack, UI.slim, P.focus, REC.on, REC.tr && REC.tr.id, P.tracks.map(t => { const o = {}; for (const k in t) if (k !== 'clips' && k !== 'fx' && k !== 'inst' && k !== 'auto' && k !== 'arp') o[k] = t[k]; return [o, t.fx.length, has(t.auto), trackIcon(t), trackKindName(t), trackSub(t), frzState(t)]; })]);
+}
+function headsSame() { return headsK != null && headsRef.length === P.tracks.length && headsRef.every((t, i) => t === P.tracks[i]) && headsKey() === headsK; }
+{ const _r = renderHeads; renderHeads = function () { const r = _r.apply(this, arguments); headsRef = P.tracks.slice(); headsK = headsKey(); return r; }; }
+
+/* 7. an edit that began but never got its end (its slider was redrawn away under the mouse, a lost mouse-up) would swallow
+   the next edits into one undo step: close it once nothing is held down any more */
+{
+  const IN = { p: 0, at: 0, k: new Set() }, hit = () => { IN.at = performance.now(); };
+  addEventListener('pointerdown', () => { IN.p = 1; hit(); }, true);
+  for (const e of ['pointerup', 'pointercancel']) addEventListener(e, () => { IN.p = 0; hit(); }, true);
+  addEventListener('keydown', e => { IN.k.add(e.code); hit(); }, true); addEventListener('keyup', e => { IN.k.delete(e.code); hit(); }, true);
+  addEventListener('blur', () => { IN.k.clear(); IN.p = 0; });
+  addEventListener('wheel', hit, { capture: true, passive: true }); addEventListener('input', hit, true);
+  setInterval(() => { if (H.pend != null && !IN.p && !IN.k.size && !REC.on && performance.now() - IN.at > 1000) end({ live: true }); }, 500);
+}
 
 /* ============ top bar wiring ============ */
 $('#play').onclick = togglePlay;
@@ -12989,7 +13201,7 @@ function renderMasterPane() {
   pane.className = 'racks';
   const c = el('div', 'card mcard'), hd = el('header', '', '<span class="nm">マスター</span>'); c.appendChild(hd);
   const top = el('div', 'mtop'), body = el('div', 'knobs'); top.appendChild(body); c.appendChild(top);
-  body.appendChild(knob({ k: 'mv', l: '音量', min: -24, max: 6, def: 0, u: 'dB' }, P.master.vol, v => { begin(); P.master.vol = v; syncGraph(); }, () => end({ live: true }), 'mv'));
+  body.appendChild(knob({ k: 'mv', l: '音量', min: -24, max: 6, def: 0, u: 'dB' }, P.master.vol, v => { begin(); P.master.vol = v; syncMix(); }, () => end({ live: true }), 'mv'));
   { // master automation: its lane opens under the last track (volume, or any knob of the master effects)
     const w = el('div', 'mauto'), b = el('button', 'btn' + (P.master.av ? ' on' : ''), (P.master.av ? '∿ オートメーションを閉じる' : '∿ オートメーション') + (hasAuto(P.master) ? ' ●' : ''));
     b.title = '曲の途中でマスターの音量やエフェクトを動かす（線はいちばん下のトラックの下に出ます）';
@@ -13096,11 +13308,11 @@ function frame(now) {
   requestAnimationFrame(frame);
   scrollFresh();
   if (UI.lite && (++fcount & 1)) return;
-  const pos = curPos();
+  const pos = curPos(), sl = tl.scrollLeft; // read before any text is written below, or the browser lays the page out twice per frame
   // only touch the DOM when the text changes: rewriting the same text every frame makes the page re-layout 60 times a second while idle
   { const b = fmtBar(pos), t = fmtTime(pos); if (b !== FR_TXT.b) { FR_TXT.b = b; PBAR.textContent = b; } if (t !== FR_TXT.t) { FR_TXT.t = t; PTIME.textContent = t; } }
   if (T.playing) {
-    followTick(pos);
+    followTick(pos, sl);
   }
   // meters only while something is sounding (and ~2 s after) to keep the page idle when nothing plays
   if (ac && (T.playing || quiet < 120) && (!UI.lite || fcount % 4 === 0)) quiet = meters(now) || T.playing ? 0 : quiet + 1;
