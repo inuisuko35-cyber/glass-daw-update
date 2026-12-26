@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612262000">
+<meta name="gd-build" content="202612262100">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -2454,7 +2454,7 @@ function scheduleClips(ctx, G, from, to, when, out) {
       if (c.notes || c.mute) continue;
       const s = SRC.get(c.src); if (!s || !s.buf) continue;
       const cs = c.start, ce = c.start + c.len;
-      const a = Math.max(cs, from), b = Math.min(ce, to);
+      const a = Math.max(cs, from), b = c.ring && to >= VSTX.to - 1e-6 ? ce : Math.min(ce, to); // (a freeze that stands in for a plug-in in an export rings out after the end like the plug-in does)
       if (b - a <= 1e-4) continue;
       const buf = clipBuf(c, s); if (!buf) continue; // still being stretched
       const base = c.rev ? buf.duration - c.offset - c.len : c.offset;
@@ -8310,7 +8310,7 @@ async function addGsmpTrack() {
 // A helper process loads the plug-in and opens its own window. Each MIDI clip is rendered through it in the
 // background (a few seconds) and played back like an audio clip; editing notes or the sound renders it again.
 INST.vst = { n: 'VSTプラグイン', p: [n_('vol', '音量', -24, 12, 0, 'dB'), n_('tail', '余韻の長さ', 0, 8, 2, 's')] };
-const VST = { list: null, open: new Map(), bufs: new Map(), pending: new Set(), queue: [], running: false, errs: new Map(), editing: new Set(), retry: new Map() };
+const VST = { list: null, open: new Map(), bufs: new Map(), pending: new Set(), queue: [], running: false, errs: new Map(), editing: new Set(), retry: new Map(), done: 0, lastBad: [] };
 const vstOk = () => !!(window.desktop && window.desktop.vst);
 const isVst = tr => !!(tr && tr.inst && tr.inst.type === 'vst');
 const vstHasPlug = tr => isVst(tr) && !!tr.inst.p.cid;
@@ -8401,14 +8401,28 @@ async function vstRender(tr, c, key) {
   // the same plug-ins can fall behind streaming from disk while the PC is busy: held notes then die ~0.3 s after they start
   // (a "release cut"). A render with such cuts is made again once (the next one is almost always clean)
   if (key != null && (VST.retry.get(key) || 0) < 1) {
-    const cuts = vstVoiceCuts(b, notes);
+    const flaws = x => [...vstVoiceCuts(x, notes), ...vstMissed(x, notes)], cuts = flaws(b);
     if (cuts.length) {
       VST.retry.set(key, (VST.retry.get(key) || 0) + 1);
       console.warn('VST: held notes cut short at', cuts.map(t => t.toFixed(2)).join(', '), 's, rendering again', tr.inst.p.name);
       await new Promise(res => setTimeout(res, 1500));
       const b2 = await vstRender(tr, c, null);
-      if (b2 && b2 !== 'empty' && vstVoiceCuts(b2, notes).length < cuts.length) { VST.retry.delete(key); return b2; }
+      if (b2 && b2 !== 'empty' && flaws(b2).length < cuts.length) { VST.retry.delete(key); return b2; }
     }
+  }
+  // the first render after a plug-in was opened can be wrong as a whole while its samples are still loading: on ui's PC Virtual Pianist
+  // came out 8 dB too quiet and with holes, and every later render was right. So the first clip is made until two renders agree
+  const op = VST.open.get(tr.id);
+  if (op && !VST_WARM.has(op)) {
+    VST_WARM.add(op); let best = b, lv = vstLevel(b), n = vstMissed(b, notes).length + vstVoiceCuts(b, notes).length;
+    for (let k = 0; k < 4; k++) {
+      const x = await vstRender(tr, c, null); if (!x || x === 'empty') break;
+      const l = vstLevel(x), m = vstMissed(x, notes).length + vstVoiceCuts(x, notes).length, same = Math.abs(l - lv) < 0.5 && m === n;
+      if (m < n || (m === n && l >= lv - 0.5)) best = x; if (same) break;
+      console.warn('VST: the first renders differ (samples still loading?)', tr.inst.p.name, lv.toFixed(1), l.toFixed(1), 'dB'); lv = l; n = m;
+      await new Promise(res => setTimeout(res, 500 * (k + 1)));
+    }
+    if (key != null) VST.retry.delete(key); return best;
   }
   if (key != null && vstHeadSilent(b, notes) && (VST.retry.get(key) || 0) < 4) {
     VST.retry.set(key, (VST.retry.get(key) || 0) + 1);
@@ -8418,6 +8432,15 @@ async function vstRender(tr, c, key) {
   }
   if (key != null) VST.retry.delete(key);
   return b;
+}
+const VST_WARM = new WeakSet(); // opened plug-ins (their entry in VST.open) whose first render was checked
+function vstLevel(b) { let s = 0; for (const d of vstChs(b)) for (let i = 0; i < d.length; i++) s += d[i] * d[i]; return 10 * Math.log10(s / b.length + 1e-12); }
+// notes that did not sound at all: nothing at their start while the other notes are at least 40 dB louder
+function vstMissed(b, notes) {
+  if (notes.length < 4) return []; const e = vstEnv(vstChs(b), b.sampleRate);
+  const a = notes.map(([t, d]) => { let m = 0; for (let f = Math.floor(t * 100); f <= Math.min(e.length - 1, (t + Math.min(d + 0.1, 0.4)) * 100); f++) if (e[f] > m) m = e[f]; return m; });
+  const mid = [...a].sort((x, y) => x - y)[a.length * 3 >> 2]; if (mid < 0.003) return [];
+  return notes.filter((n, i) => a[i] < mid * 0.01).map(n => n[0]);
 }
 // held notes whose sound breaks off suddenly while they are still held: [t, d] in seconds from the buffer's start.
 // Looks at a 10 ms level envelope: a note counts as cut when, between 0.15 s after its start and its end (at most 1.5 s in),
@@ -8470,7 +8493,7 @@ async function vstWork() {
       const m = vstMissing(); if (!m.length) break;
       const { tr, c, k } = m[0]; VST.pending.add(k); libStatus(`VSTの音を作成中…（${tr.inst.p.name}）`);
       let b = null; try { b = await vstRender(tr, c, k); } catch (e) { console.error(e); }
-      VST.pending.delete(k);
+      VST.pending.delete(k); VST.done++;
       if (b) { VST.bufs.set(k, b); if (typeof nl2Preload === 'function' && !(typeof frzState === 'function' && frzState(tr) === 'ok')) nl2Preload(b); /* a frozen track plays its freeze: the engine gets this render only when it is used */ if (VST.bufs.size > 300) VST.bufs.delete(VST.bufs.keys().next().value); UI.dirty = true; }
       else { VST.bufs.set(k, null); toast('VSTの音を作れませんでした: ' + (VST.errs.get(tr.id) || ''), 5000); }
     }
@@ -8480,10 +8503,81 @@ let vstT = null;
 function vstKick() { clearTimeout(vstT); vstT = setTimeout(vstWork, 250); }
 setInterval(() => { if (vstOk() && P.tracks.some(vstHasPlug) && vstMissing().length) vstKick(); }, 700);
 // every clip an offline render needs is there (toMaster: the render's own tracks, for a freeze: only those)
-async function vstReady(toMaster) {
+async function vstReady(toMaster, to = Infinity) {
+  vstxEnd(); VSTX.to = to; VST.lastBad = [];
   if (!vstOk() || !P.tracks.some(t => vstHasPlug(t) && !rtOn(t))) return;
   const only = typeof frzOnlyOf === 'function' && frzOnlyOf(toMaster), w = { ids: only ? new Set(only.keys()) : null }; VST_WANT.add(w);
-  try { for (let i = 0; i < 600 && (vstMissing().length || VST.running); i++) { vstWork(); await new Promise(r => setTimeout(r, 200)); } } finally { VST_WANT.delete(w); }
+  try {
+    // a clip that could not be rendered before gets another chance now instead of staying silent
+    if (!only) for (const t of P.tracks) if (vstHasPlug(t) && !rtOn(t)) for (const c of t.clips) if (c.notes && !c.mute && VST.bufs.get(vstKey(t, c)) === null) VST.bufs.delete(vstKey(t, c));
+    // as long as clips keep getting done, however many there are (this used to stop after 2 minutes, and a song with many plug-ins was
+    // then exported without the clips that were still missing)
+    for (let n = VST.done, at = Date.now(); (vstMissing().length || VST.running) && Date.now() - at < 300000;) { vstWork(); await new Promise(r => setTimeout(r, 200)); if (VST.done !== n) { n = VST.done; at = Date.now(); } }
+    if (!only) await vstVerify();
+  } finally { VST_WANT.delete(w); }
+}
+// ---- an export renders the plug-ins again, and a render can come out with holes: Virtual Pianist lost 5.7 s of ui's song on
+// 2026-12-26 (whole notes missing), while playback, which uses the freeze, was fine. So before a mix is made every clip of a frozen
+// track is compared with the freeze: where one sounds, the other has to sound too. A render with holes is replaced by the freeze, which
+// is exactly what playback plays; when both have holes, the clip is rendered again
+const VSTX = new Map();        // track id -> the freeze an offline render plays instead of the track (perf.js frzView)
+const vstxEnd = () => { VSTX.clear(); for (const k of [...SRC.keys()]) if (k.startsWith('frzx:')) SRC.delete(k); };
+const VST_CK = new WeakMap();  // render -> the freeze (signature) it was found good against
+const VST_REF = new WeakMap(); // the freeze (perf.js FRZ) -> level envelopes of its stored copy
+function vstEnv(chs, sr) { // RMS per 10 ms
+  const F = Math.max(1, Math.round(sr * 0.01)), n = Math.floor(chs[0].length / F), e = new Float32Array(n);
+  for (let f = 0; f < n; f++) { let s = 0; const a = f * F; for (const d of chs) for (let i = a; i < a + F; i++) s += d[i] * d[i]; e[f] = Math.sqrt(s / (F * chs.length)); } return e;
+}
+const vstChs = b => { const o = []; for (let c = 0; c < b.numberOfChannels; c++) o.push(b.getChannelData(c)); return o; };
+// where notes are held and A sounds but B is silent (20 dB below the usual difference of the two, 80 ms or longer): [from, to] in s
+function vstHoles(A, B, notes) {
+  const n = Math.min(A.length, B.length), held = new Uint8Array(n), at = t => Math.max(0, Math.min(n, Math.round(t * 100)));
+  for (const [t, d] of notes) held.fill(1, at(t + 0.03), Math.max(at(t + 0.03), at(t + d - 0.02)));
+  let pk = 0; for (let f = 0; f < n; f++) if (held[f] && A[f] > pk) pk = A[f]; if (!pk) return [];
+  const loud = f => held[f] && A[f] > pk * 0.03, q = []; for (let f = 0; f < n; f++) if (loud(f) && B[f] > 1e-6) q.push(B[f] / A[f]);
+  q.sort((x, y) => x - y); const g = q.length ? q[q.length * 3 >> 2] : 1; // (the upper quartile: holes must not count as usual)
+  const out = []; let s = -1;
+  for (let f = 0; f <= n; f++) {
+    let hole = f < n && loud(f); if (hole) { let m = 0; for (let k = Math.max(0, f - 2); k <= Math.min(n - 1, f + 2); k++) if (B[k] > m) m = B[k]; hole = m < A[f] * g * 0.1; }
+    if (hole) { if (s < 0) s = f; } else if (s >= 0) { if (f - s >= 8) out.push([s / 100, f / 100]); s = -1; }
+  }
+  return out;
+}
+async function vstRef(tr) { // the stored copy of a freeze that is up to date
+  const f = typeof FRZ !== 'undefined' && tr.frz && frzState(tr) === 'ok' ? FRZ.get(tr.id) : null; if (!f) return null;
+  let r = VST_REF.get(f); if (r) return r;
+  const v = await idbGet('frz:' + tr.id).catch(() => null); if (!v || !v.ch || !v.ch.length || v.sig !== f.sig) return null;
+  VST_REF.set(f, r = { env: vstEnv(v.ch, v.sr), from: v.from, sig: v.sig }); return r;
+}
+async function vstVerify() {
+  for (const tr of P.tracks) {
+    if (!vstHasPlug(tr) || rtOn(tr)) continue; const clips = tr.clips.filter(c => c.notes && !c.mute); if (!clips.length) continue;
+    const ref = await vstRef(tr), log = []; let swap = false, bad = false;
+    for (const c of clips) {
+      const k = vstKey(tr, c), notes = vstNotes(tr, c); let b = VST.bufs.get(k); if (b === 'empty') continue;
+      if (!b) { if (ref) swap = true; else bad = true; log.push(c.start.toFixed(1) + ' s: no render'); continue; }
+      if (!ref) { if (vstMissed(b, notes).length) bad = true; continue; }
+      if (VST_CK.get(b) === ref.sig) continue;
+      const R = ref.env.subarray(Math.max(0, Math.round((c.start - ref.from) * 100)));
+      for (let n = 0; ; n++) {
+        const e = vstEnv(vstChs(b), b.sampleRate), h = vstHoles(R, e, notes); if (!h.length) { VST_CK.set(b, ref.sig); break; }
+        log.push(h.map(x => (c.start + x[0]).toFixed(2) + '-' + (c.start + x[1]).toFixed(2)).join(' '));
+        if (!vstHoles(e, R, notes).length || n >= 2) { swap = true; break; }
+        while (VST.running) await new Promise(r => setTimeout(r, 100));
+        VST.running = true; let b2 = null; try { b2 = await vstRender(tr, c, null); } catch (x) { console.error(x); } finally { VST.running = false; }
+        if (b2 && b2 !== 'empty') VST.bufs.set(k, b = b2);
+      }
+    }
+    if (swap) { const f = await vstFrzCopy(tr); if (f) VSTX.set(tr.id, f); else bad = true; }
+    if (log.length) console.warn('export: holes in the plug-in render of', tr.name, log.join(' | '), swap && !bad ? '-> the freeze is used' : '');
+    if (log.length) (VST.holes = VST.holes || []).push({ at: Date.now(), id: tr.id, log, frz: VSTX.has(tr.id) });
+    if (bad) VST.lastBad.push(tr.name);
+  }
+}
+async function vstFrzCopy(tr) {
+  const f = FRZ.get(tr.id), v = f && frzState(tr) === 'ok' && await idbGet('frz:' + tr.id).catch(() => null); if (!v || !v.ch || !v.ch.length || v.sig !== f.sig) return null;
+  const buf = new AudioBuffer({ numberOfChannels: v.ch.length, length: v.ch[0].length, sampleRate: v.sr }); v.ch.forEach((d, c) => buf.copyToChannel(d, c));
+  return { buf, from: v.from, len: v.len, sig: v.sig };
 }
 
 // playback: each rendered clip plays once per pass, from wherever the pass starts
@@ -8506,7 +8600,7 @@ function scheduleVst(ctx, G, from, to, when, out) {
   }
 }
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { _sa(ctx, G, from, to, when, out); scheduleVst(ctx, G, from, to, when, out); }; }
-{ const _ro = renderOffline; renderOffline = async function (o) { await vstReady(o && o.toMaster); return _ro(o); }; }
+{ const _ro = renderOffline; renderOffline = async function (o) { await vstReady(o && o.toMaster, o && o.to); try { return await _ro(o); } finally { vstxEnd(); } }; }
 { const _st = stopSources; stopSources = function (at) { VST_STARTED.clear(); return _st(at); }; }
 
 // playing the keyboard / preview: the note is rendered on the spot (a short delay)
@@ -8861,7 +8955,7 @@ function rtLatency(ctx) { // frames the whole mix is late by
 // add no latency). This used to count them anyway, so every frozen track with a VST effect came out one block (23 ms)
 // early against the rest of the mix
 function rtLatencyFor(probe, toMaster) {
-  const v = (typeof FRZ_BYPASS !== 'undefined' && FRZ_BYPASS) || typeof frzView !== 'function' ? null : frzView(probe, frzOnlyOf(toMaster)) /* the same choice the offline graph makes */;
+  const v = typeof frzView !== 'function' ? null : FRZ_BYPASS ? frzXView() : frzView(probe, frzOnlyOf(toMaster)) /* the same choice the offline graph makes */;
   return typeof frzWithV === 'function' ? frzWithV(v, () => rtLatency(probe)) : rtLatency(probe);
 }
 // the graph is rebuilt when a track switches between real time and pre-rendered
@@ -8975,7 +9069,7 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
 // ---- export: the offline context stops after each block until the helper has answered it
 { const _ro = renderOffline; renderOffline = async function (o) {
   if (!rtNeeded()) return _ro(o);
-  await vstReady(o.toMaster);
+  await vstReady(o.toMaster, o.to);
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   await ensureLibs(true); await ensureDerivedAll();
   const probe = { sampleRate: sr }, latF = rtLatencyFor(probe, toMaster);
@@ -9017,7 +9111,7 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   let out;
   try { out = await oc.startRendering(); }
   finally {
-    libStatus('');
+    libStatus(''); vstxEnd();
     RT.lastOffFail = streams.reduce((n, s) => n + (s.offFail || 0), 0);
     for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); }
   }
@@ -10925,16 +11019,16 @@ let FRZ_HIST = null, frzInEnd = false; // only inside end(): there the step in h
   return _a.apply(this, arguments);
 }; }
 { const _s = syncGraph; syncGraph = function () { frzTouch(); return _s.apply(this, arguments); }; }
-function frzStandIn(tr, f) {
+function frzStandIn(tr, f, pre = 'frz:') {
   const auto = {}; if (tr.auto) { if (tr.auto.vol) auto.vol = tr.auto.vol; if (tr.auto.pan) auto.pan = tr.auto.pan; }
   const clip = (id, buf, start, len) => {
     if (!SRC.has(id) || SRC.get(id).buf !== buf) SRC.set(id, { id, name: tr.name + '（フリーズ）', bytes: null, buf, rev: null, peaks: null });
-    return { id, src: id, name: tr.name, start, offset: 0, len, gain: 0, fi: 0, fo: 0, rev: false };
+    return { id, src: id, name: tr.name, start, offset: 0, len, gain: 0, fi: 0, fo: 0, rev: false, ring: pre === 'frzx:' };
   };
   // a freeze with long stretches of exact silence is kept as the pieces that sound (frzSplit): one clip per piece,
   // each starting on the very sample frame it had in the whole render
-  const clips = !f ? [] : f.segs ? f.segs.map((s, i) => clip('frz:' + tr.id + ':' + i, s.buf, f.from + s.a / s.buf.sampleRate, Math.min(s.buf.length, f.len * s.buf.sampleRate - s.a) / s.buf.sampleRate)).filter(c => c.len > 0)
-    : [clip('frz:' + tr.id, f.buf, f.from, f.len)];
+  const clips = !f ? [] : f.segs ? f.segs.map((s, i) => clip(pre + tr.id + ':' + i, s.buf, f.from + s.a / s.buf.sampleRate, Math.min(s.buf.length, f.len * s.buf.sampleRate - s.a) / s.buf.sampleRate)).filter(c => c.len > 0)
+    : [clip(pre + tr.id, f.buf, f.from, f.len)];
   return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto, clips };
 }
 // the buffers a freeze plays from
@@ -10977,13 +11071,17 @@ function frzInstall(id, f, kept) {
 // the track list the engine should use right now (null = use P.tracks as it is). `only` is set only for the freeze
 // render's own graph (recognised by its toMaster set), so an export or meter running meanwhile still hears the whole song
 let FRZ_BYPASS = false; // an export: every track is rendered fresh, never from a frozen copy
+// except a track whose plug-in render came out with holes: that one plays its freeze (vst.js vstVerify)
+const frzX = t => { const f = typeof VSTX !== 'undefined' && VSTX.get(t.id); return f && f.sig === frzSig(t) ? f : null; };
+const frzXView = () => typeof VSTX !== 'undefined' && VSTX.size ? P.tracks.map(t => { const x = frzX(t); return x ? frzStandIn(t, x, 'frzx:') : t; }) : null;
 function frzView(ctx, only) {
-  if (FRZ_BYPASS && !only && ctx && ((typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) || natWaCtx(ctx))) return null;
-  let any = !!only || FRZ_LOAD.size > 0; if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
+  if (FRZ_BYPASS && !only && ctx && ((typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) || natWaCtx(ctx))) return frzXView();
+  let any = !!only || FRZ_LOAD.size > 0 || (typeof VSTX !== 'undefined' && VSTX.size > 0); if (!any) for (const t of P.tracks) if (t.frz && FRZ.has(t.id)) { any = true; break; }
   if (!any) return null;
   const out = [];
   for (const t of P.tracks) {
     if (only) { if (only.has(t.id)) out.push(only.get(t.id)); continue; }
+    const x = ctx && ctx !== ac && frzX(t); if (x) { out.push(frzStandIn(t, x, 'frzx:')); continue; }
     out.push((!only && (ctx == null || ctx === ac) ? frzPlays(t) : frzState(t) === 'ok') && frzUsable(ctx, FRZ.get(t.id)) ? frzStandIn(t, FRZ.get(t.id)) : t);
   }
   return out;
@@ -11046,12 +11144,12 @@ async function freezeTrack(tr, { quiet = false } = {}) {
       // sample-streaming plug-ins (Virtual Pianist VOGUE) can cut held notes short when the PC was busy while rendering:
       // check the freeze itself, and make it again (with fresh plug-in renders) while that finds fewer cuts
       const vn = frzVstNotes(tr, from); await frzBreath();
-      if (vn) for (let k = 0, cuts = vstVoiceCuts(buf, vn); cuts.length && k < 2; k++) {
+      if (vn) for (let k = 0, flaws = x => [...vstVoiceCuts(x, vn), ...vstMissed(x, vn)], cuts = flaws(buf); cuts.length && k < 2; k++) {
         console.warn('freeze: held notes cut short at', cuts.map(t => (from + t).toFixed(2)).join(', '), 's, rendering again', tr.name);
         for (const c of tr.clips) if (c.notes) { const vk = vstKey(tr, c); VST.bufs.delete(vk); VST.retry.set(vk, 1); }
         await new Promise(res => setTimeout(res, 2000));
         const b2 = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
-        const c2 = vstVoiceCuts(b2, vn); if (c2.length >= cuts.length) break;
+        const c2 = flaws(b2); if (c2.length >= cuts.length) break;
         buf = b2; cuts = c2; if (!quiet) toast(`「${tr.name}」の音切れを見つけたので、フリーズを作り直しました`, 4000);
       }
     } finally { FRZ_VIEWS.delete(key); }
@@ -12651,7 +12749,7 @@ function natWaFiles(rc) { // planar float32 of every buffer and curve the graph 
 async function natWaRender(o) {
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   const t0 = performance.now();
-  if (typeof vstReady === 'function') await vstReady(toMaster);
+  if (typeof vstReady === 'function') await vstReady(toMaster, to);
   if (typeof tstUsed === 'function' && tstUsed() && typeof tstLoad === 'function') await tstLoad();
   await ensureLibs(true); await ensureDerivedAll();
   const vst = typeof rtNeeded === 'function' && rtNeeded();
@@ -12675,7 +12773,7 @@ async function natWaRender(o) {
   let nT = 0; for (let t = 0.5; from + t < to - 1e-6; t += 0.5) nT++;
   for (let k = 0; (done < to - 1e-6 || ticks < nT) && k < 100000; k++) await new Promise(r => setTimeout(r, 0));
   rc.startRendering(); const ops = rc.ops.slice(); // late ops (a voice's tidy-up timer) are not part of the render
-  const cleanup = () => { for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); } };
+  const cleanup = () => { vstxEnd(); for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); } };
   try {
     if (rc.unsupported && rc.unsupported.size) throw new Error('未対応の部品: ' + [...rc.unsupported].join(', '));
     libStatus('新しいエンジン：VSTの準備中…');
@@ -13083,6 +13181,7 @@ function mixCheck(buf, pk, lu) {
   const tailSil = (d0.length - 1 - last) / sr; if (tailSil > Number(EX.tail) + 1.5) w.push(`終わりに ${tailSil.toFixed(1)} 秒の無音があります`);
   if (isFinite(lu) && lu < -20) w.push(`音量が小さめです（${lu.toFixed(1)} LUFS。YouTubeの目安は −14）。マスターのリミッターで持ち上げると聴きやすくなります`);
   if (isFinite(lu) && lu > -8) w.push(`かなり大きく、つぶれ気味です（${lu.toFixed(1)} LUFS）。YouTubeでは自動で下げられるので −14 付近がおすすめ`);
+  if (typeof VST !== 'undefined' && VST.lastBad.length) w.unshift(`プラグインの音が一部抜けているかもしれません：${VST.lastBad.join('、')}（トラックをフリーズしてからもう一度書き出すと直ることがあります）`);
   const solo = P.tracks.filter(t => t.solo); if (solo.length) w.push(`ソロのままのトラックがあります：${solo.map(t => t.name).join('、')}（ほかのトラックが入っていません）`);
   const mut = P.tracks.filter(t => t.mute && t.clips.length && t.type !== 'lyric'); if (mut.length) w.push(`ミュート中のトラック：${mut.map(t => t.name).join('、')}`);
   return w;
