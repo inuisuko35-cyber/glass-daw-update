@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612262300">
+<meta name="gd-build" content="202612262330">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13266,6 +13266,14 @@ function confirmWarn(list, canLimit) {
     if (canLimit) note.querySelector('.lim').onclick = () => done('limit');
   });
 }
+// The song's sounds live at 48 kHz. A 44.1 kHz render plays each of them at another rate, and the engine only interpolates between two
+// samples for that: hats and air came out 1.3-2.4 dB too quiet at 8-16 kHz (ui's song, 2026-12-26; 44.1 is the default here). So the mix
+// is made at 48 kHz, exactly like playback, and the finished file is converted once with a long filter
+async function renderExport(o) {
+  if (o.sr >= 48000) return renderOffline(o);
+  const b = await renderOffline({ ...o, sr: 48000 }), ch = []; for (const d of vstChs(b)) ch.push(await vstResample(d, 48000, o.sr));
+  const r = new AudioBuffer({ numberOfChannels: ch.length, length: ch[0].length, sampleRate: o.sr }); ch.forEach((d, c) => r.copyToChannel(d, c)); return r;
+}
 function openExport() { end(); pause(); exportNote(); $('#exportModal').hidden = false; }
 $('#exportBtn').onclick = openExport;
 $('#exportCancel').onclick = () => $('#exportModal').hidden = true;
@@ -13277,7 +13285,7 @@ $('#exportGo').onclick = async () => {
     if (EX.what !== 'midi') await afForExport(n => { $('#exportNote').textContent = `「${n}」の音を準備中…`; });
     if (EX.what === 'mix') {
       $('#exportNote').textContent = 'ミックスを書き出し中…';
-      const buf = await renderOffline({ from: a, to: b, tail: Number(EX.tail), sr });
+      const buf = await renderExport({ from: a, to: b, tail: Number(EX.tail), sr });
       const pk = g2db(bufPeak(buf)), lu = lufs(buf);
       const warn = mixCheck(buf, pk, lu);
       if (warn.length) {
@@ -13298,7 +13306,7 @@ $('#exportGo').onclick = async () => {
       const trs = P.tracks.filter(t => t.type !== 'lyric').filter(t => t.clips.length || (t.type === 'bus' && P.tracks.some(s => (s.sends || {})[t.id] > -60)));
       for (let i = 0; i < trs.length; i++) {
         $('#exportNote').textContent = `ステム ${i + 1}/${trs.length}「${trs[i].name}」を書き出し中…`;
-        const buf = await renderOffline({ from: a, to: b, tail: Number(EX.tail), mix: false, toMaster: new Set([trs[i].id]), masterFx: false, sr });
+        const buf = await renderExport({ from: a, to: b, tail: Number(EX.tail), mix: false, toMaster: new Set([trs[i].id]), masterFx: false, sr });
         const mp3 = EX.fmt === 'mp3', nm = `${base}_${String(i + 1).padStart(2, '0')}_${safeName(trs[i].name)}.${mp3 ? 'mp3' : 'wav'}`;
         if (dir) { const w = mp3 ? await encodeMp3(buf, 320) : encodeWav(buf, bits); await window.desktop.writeIn({ dir, name: nm, bytes: new Uint8Array(await w.arrayBuffer()) }); }
         else { download(mp3 ? await encodeMp3(buf, 320) : encodeWav(buf, bits), nm); await new Promise(r => setTimeout(r, 400)); }
