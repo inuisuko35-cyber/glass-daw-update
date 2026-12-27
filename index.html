@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612271415">
+<meta name="gd-build" content="202612271431">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -12825,7 +12825,7 @@ function nl2Ctx() {
   let c = new LiveCtx(NL2_SR, send);
   NL2.ctx = c;
   (async () => {
-    const o = await send('out'); if (!o || !o.ok) { NL2.err = (o && o.error) || 'no output'; return; }
+    const o = await send('out'); if (!o || !o.ok) { NL2.err = (o && o.error) || 'no output'; nl2Recover(c, send); return; }
     const sr = o.o && o.o.sr; NL2.sr = sr || 0; if (o.o && o.o.lat) c.outputLatency = o.o.lat;
     // an older helper (no "rs" in its answer) cannot convert rates: then the graph must run at the card's rate (old way)
     if (sr && !o.o.rs && Math.abs(sr - c.sampleRate) > 0.5) { nl2Restart(sr, o.o.lat); return; }
@@ -12835,10 +12835,13 @@ function nl2Ctx() {
 }
 // the engine's live graph for context c: freezes preloaded, then the clock and reports polled while c is the one in use
 async function nl2Go(c, send) {
-  const lv = await send('live', [c.sampleRate]); if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; return; }
+  const lv = await send('live', [c.sampleRate]); if (NL2.ctx !== c) return; if (!lv || !lv.ok) { NL2.err = (lv && lv.error) || 'no live graph'; if ((NL2.rec || 0) < 10) nl2Recover(c, send); return; } // (the helper can die right here too)
   c._go();
   try { for (const f of FRZ.values()) for (const b of frzBufs(f)) c.preload(b); } catch (e) {}
-  const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); if (r && !r.ok && /no live graph/.test(r.error || '')) { nl2Recover(c, send); return; } if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
+  let t0 = 0; const poll = async () => { if (NL2.ctx !== c) return; const r = await send('ltime'); // (a helper that was started again answers {t: 0} and nothing else: that went unnoticed, and the song stayed silent and still until the
+    // app was opened again, 2026-12-27. The same when the graph is there but its clock never starts: the sound card went to the old helper)
+    if (r && r.ok && r.t > 0) { t0 = 0; if (r.t > 60) NL2.rec = 0; } else if (r && r.ok && !t0) t0 = performance.now();
+    if (r && (r.ok ? r.o && !r.o.st && !r.o.taps && !(r.t > 0) || t0 && performance.now() - t0 > 6000 : /no live graph/.test(r.error || ''))) { nl2Recover(c, send); return; } if (r && r.ok) { if (isFinite(r.t)) c.clock(r.t); if (r.o) c._report(r.o); } setTimeout(poll, 100); };
   poll();
 }
 // the helper crashed and was started again: it has neither the sound card nor the graph, and everything stayed silent until the
@@ -12849,7 +12852,7 @@ async function nl2Recover(c, send) {
   if (NL2.ctx !== c) return;
   const o = await send('out'); if (NL2.ctx !== c) return;
   if (!o || !o.ok) { if (n < 10) nl2Recover(c, send); else NL2.err = (o && o.error) || 'no output'; return; }
-  nl2Restart(c.sampleRate, o.o && o.o.lat); toast('音の係が落ちたので、つなぎ直しました', 5000);
+  NL2.err = ''; nl2Restart(c.sampleRate, o.o && o.o.lat); toast('音の係が落ちたので、つなぎ直しました', 5000);
 }
 // a new, empty live context at the sound card's rate (first start, or an output that runs at another rate): the song's
 // graph is built again on it
