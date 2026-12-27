@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612271340">
+<meta name="gd-build" content="202612271415">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1586,9 +1586,9 @@ function end(opts = {}) {
   if (!histSame(s, was)) { H.u.push(was); if (H.u.length > 300) H.u.shift(); H.r.length = 0; changed(opts); }
   updUndo();
 }
-function act(fn, opts) { begin(); fn(); end(opts); }
-function undo() { end(); if (!H.u.length) return; H.r.push(histSnap()); P = histSong(H.u.pop()); afterLoad(true); toast('元に戻しました'); }
-function redo() { end(); if (!H.r.length) return; H.u.push(histSnap()); P = histSong(H.r.pop()); afterLoad(true); toast('やり直しました'); }
+function act(fn, opts) { begin(); try { fn(); } finally { end(opts); } } // (closed even if fn fails: left open, every later edit became one undo step)
+function undo() { end(); if (!H.u.length) return; H.r.push(histSnap()); rollKeepSel(() => { P = histSong(H.u.pop()); afterLoad(true); }); toast('元に戻しました'); }
+function redo() { end(); if (!H.r.length) return; H.u.push(histSnap()); rollKeepSel(() => { P = histSong(H.r.pop()); afterLoad(true); }); toast('やり直しました'); }
 function updUndo() { $('#undoBtn').disabled = !H.u.length; $('#redoBtn').disabled = !H.r.length; }
 function changed(opts = {}) {
   for (const t of P.tracks) autoClean(t); autoClean(P.master);
@@ -1739,6 +1739,9 @@ async function askTempo(bar, cur) {
 // so an effect costs nothing until it is added, and a switched-off effect is left out of the graph.
 const st = ctx => { const g = ctx.createGain(); g.channelCount = 2; g.channelCountMode = 'explicit'; g.channelInterpretation = 'speakers'; return g; };
 const mono = ctx => { const g = ctx.createGain(); g.channelCount = 1; g.channelCountMode = 'explicit'; g.channelInterpretation = 'speakers'; return g; };
+// a delay line that stays stereo. An ordinary one goes back to mono, and drops everything still in it, when the last clip feeding it
+// has ended (Chrome does that too): behind the plug-in delay a short hit with a pause after it was lost altogether
+const dly2 = (ctx, max) => { const d = ctx.createDelay(max); d.channelCount = 2; d.channelCountMode = 'explicit'; d.channelInterpretation = 'speakers'; return d; };
 const gn = (ctx, v = 1) => { const g = ctx.createGain(); g.gain.value = v; return g; };
 function bq(ctx, type, f, q, gain) { const b = ctx.createBiquadFilter(); b.type = type; b.frequency.value = f; if (q != null) b.Q.value = q; if (gain != null) b.gain.value = gain; return b; }
 function dryWet(ctx) {
@@ -2089,7 +2092,7 @@ const FX = {
     n_('wow', 'ヨレ', 0, 1, 0.3, '%'), n_('noise', 'ノイズ', 0, 1, 0.2, '%'), n_('lp', 'こもり', 1000, 14000, 5000, 'Hz', true), n_('hp', '低音カット', 20, 800, 120, 'Hz', true),
     n_('drive', '歪み', 0, 24, 5, 'dB'), n_('bits', 'ビット数', 4, 16, 12, 'bit', false, 1), MIX(1)],
     make(ctx, E) {
-      const dw = dryWet(ctx), hp = bq(ctx, 'highpass', 120, .707), lp = bq(ctx, 'lowpass', 5000, .707), d = ctx.createDelay(0.1), sh = ctx.createWaveShaper(); d.delayTime.value = 0.012;
+      const dw = dryWet(ctx), hp = bq(ctx, 'highpass', 120, .707), lp = bq(ctx, 'lowpass', 5000, .707), d = dly2(ctx, 0.1), sh = ctx.createWaveShaper(); d.delayTime.value = 0.012;
       chain(dw.i, hp, lp, d, sh, dw.w);
       const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), g1 = gn(ctx, 0), g2 = gn(ctx, 0); o1.frequency.value = 0.55; o2.frequency.value = 6.3;
       chain(o1, g1, d.delayTime); chain(o2, g2, d.delayTime); o1.start(0); o2.start(0);
@@ -2121,7 +2124,7 @@ const FX = {
     s_('bsync', 'テンポに合わせる', [['off', 'しない'], ['1', '残響1拍'], ['2', '残響2拍'], ['4', '残響1小節'], ['8', '残響2小節']], 'off', true),
     n_('pre', 'プリディレイ', 0, 250, 20, 'ms'), n_('damp', '明るさ', 1000, 20000, 7000, 'Hz', true), n_('lc', '低音カット', 20, 1000, 180, 'Hz', true), MIX(0.25)],
     make(ctx, E, p) {
-      const dw = dryWet(ctx), pd = ctx.createDelay(1), hp = bq(ctx, 'highpass', 180, .707), cv = ctx.createConvolver(); chain(dw.i, pd, hp, cv, dw.w);
+      const dw = dryWet(ctx), pd = dly2(ctx, 1), hp = bq(ctx, 'highpass', 180, .707), cv = ctx.createConvolver(); chain(dw.i, pd, hp, cv, dw.w);
       const s = { ...p }; let tm = null;
       // tempo sync: the tail lasts exactly N beats, the pre-delay is a 1/64 note, so the space breathes with the groove
       const syn = () => s.bsync && s.bsync !== 'off', bs = () => 60 / P.bpm;
@@ -2254,6 +2257,10 @@ const FX_PRESETS = [
 ];
 function fxDefaults(type) { const o = {}; for (const p of FX[type].p) o[p.k] = p.def; return o; }
 function newFx(type, over) { return { id: uid(), type, on: true, p: Object.assign(fxDefaults(type), over || {}) }; }
+// an effect that moves with the song (beat ducker, trance gate, synced tremolo ...) has to run on through the pauses of its track. A node
+// that gets no sound is put to sleep and its LFO stands still with it: after a pause the dips no longer fell on the beat, in playback
+// and in exports. A source that never starts keeps it awake without costing anything to speak of
+function keepAwake(ctx, node) { try { const k = ctx.createConstantSource(); k.offset.value = 0; k.connect(node); k.start(1e6); return k; } catch (e) { return null; } }
 function createFx(ctx, f, songPos) {
   const def = FX[f.type];
   const E = { init: true, songPos: songPos || (() => 0),
@@ -2261,6 +2268,7 @@ function createFx(ctx, f, songPos) {
   const inst = def.make(ctx, E, f.p, f);
   for (const p of def.p) inst.set(p.k, f.p[p.k] ?? p.def);
   E.init = false; inst.def = def; inst.E = E;
+  if (inst.start && inst.i) inst.awake = keepAwake(ctx, inst.i);
   return inst;
 }
 
@@ -2329,7 +2337,7 @@ function buildGraph(ctx, { mix = true, toMaster = null, masterFx = true, live = 
     const pb = tr.type === 'midi' && autoPts(tr, 'pb'); let bend = null;
     if (pb) { bend = ctx.createConstantSource(); bend.offset.value = autoAt(pb, 0) * 100; bend.start(); G.bends.push(bend); }
     let lfo = null, lfoL = null; const ip = tr.type === 'midi' && tr.inst && tr.inst.type === 'synth' && tr.inst.p;
-    if (ip && ip.lfoT && ip.lfoT !== 'off') { lfo = gn(ctx, 1); lfoL = makeLFO(ctx, { songPos }, lfo); lfoL.set(ip.lfoS || 'sine', syncSec(ip.lfoR || '0.5', 1)); const L0 = lfoL; G.starters.push({ start: (w, p) => { L0.free = false; L0.start(w, p); }, stop: w => { L0.free = false; L0.stop(w); } }); }
+    if (ip && ip.lfoT && ip.lfoT !== 'off') { lfo = gn(ctx, 1); lfoL = makeLFO(ctx, { songPos }, lfo); lfoL.set(ip.lfoS || 'sine', syncSec(ip.lfoR || '0.5', 1)); const L0 = lfoL; G.starters.push({ start: (w, p) => { L0.free = false; L0.start(w, p); }, stop: w => { L0.free = false; L0.stop(w); } }); const run = gn(ctx, 0); lfo.connect(run); run.connect(mIn); } // (always heard by something, at 0: with no note playing the LFO stood still and came out of time)
     G.tracks.set(tr.id, { inp, pre, auto, fader, pan, bend, lfo, lfoL, sends: new Map() });
   }
   // grouped tracks play into their group instead of the master (a group itself always goes to the master)
@@ -2446,6 +2454,11 @@ function syncMix() {
 // a knob moved: push the value straight into the running node (no rebuild)
 function liveFxParam(f, k, v) { const inst = LG && LG.fx.get(f.id); if (inst) { inst.set(k, v); if (inst.pv) inst.pv[k] = v; } }
 
+// the nearest whole sample frame at t. A sound started between two frames is read between its samples all the way through, and
+// that costs treble (-3 to -4 dB at 14 kHz, more above): the same hat came out bright or dull depending on where play was pressed
+const frameAt = (ctx, t) => Math.floor(Math.round(t * ctx.sampleRate * 1024) / 1024 + 0.5);
+const onFrame = (ctx, t) => Number.isFinite(t) ? Math.max(0, frameAt(ctx, t)) / ctx.sampleRate : t;
+
 /* schedule every clip overlapping song range [from,to) to start at context time `when` */
 function scheduleClips(ctx, G, from, to, when, out) {
   for (const tr of P.tracks) {
@@ -2455,9 +2468,16 @@ function scheduleClips(ctx, G, from, to, when, out) {
       const s = SRC.get(c.src); if (!s || !s.buf) continue;
       const cs = c.start, ce = c.start + c.len;
       const a = Math.max(cs, from), b = c.ring && to >= VSTX.to - 1e-6 ? ce : Math.min(ce, to); // (a freeze that stands in for a plug-in in an export rings out after the end like the plug-in does)
-      if (b - a <= 1e-4) continue;
+      if (b - a <= 1e-9) continue;
       const buf = clipBuf(c, s); if (!buf) continue; // still being stretched
       const base = c.rev ? buf.duration - c.offset - c.len : c.offset;
+      const w0 = when + (a - from), sr = ctx.sampleRate, whole = buf.sampleRate === sr && !(c.ts > 0);
+      // A long clip is played in pieces, one per scheduling pass. Which sample frame a piece starts and ends on is counted out here:
+      // left to start(when, offset, duration) the two ends were rounded on their own, and depending on where play was pressed one
+      // sample was played twice or not at all at many of the joints (clicks in long clips and frozen tracks)
+      const fr = t => frameAt(ctx, t), m = fr(when + (cs - from)), i0 = Math.round(base * sr);
+      const ka = a > cs ? fr(w0) : m, kb = b < ce ? fr(when + (b - from)) : m + Math.round((base + c.len) * sr) - i0;
+      if (whole && kb <= ka) continue;
       const src = ctx.createBufferSource(); src.buffer = buf;
       const g = st(ctx); // explicit stereo: a mono file is copied to L and R at full level
       src.connect(g); g.connect(clipOut(ctx, c, inp));
@@ -2467,14 +2487,15 @@ function scheduleClips(ctx, G, from, to, when, out) {
       if (fi > 0 && cs + fi > a && cs + fi < b) pts.push(cs + fi);
       if (fo > 0 && ce - fo > a && ce - fo < b) pts.push(ce - fo);
       pts.sort((p, q) => p - q);
-      const w0 = when + (a - from);
-      g.gain.setValueAtTime(env(pts[0] - cs) * cg, w0);
+      // (half a frame before the sound's first frame: a gain set later than that let one sample through at full level)
+      g.gain.setValueAtTime(env(pts[0] - cs) * cg, Math.max(0, (whole ? ka : frameAt(ctx, w0)) - 0.5) / sr);
       for (let i = 1; i < pts.length; i++) g.gain.linearRampToValueAtTime(env(pts[i] - cs) * cg, w0 + (pts[i] - a));
       if (c.ts > 0 && ce - c.ts < b) { // tape stop: the clip slows to a halt over its last c.ts seconds
         const ts0 = Math.max(a, ce - c.ts), r0 = ts0 > ce - c.ts ? 1 - (ts0 - (ce - c.ts)) / c.ts * 0.97 : 1;
         src.playbackRate.setValueAtTime(r0, w0 + (ts0 - a)); src.playbackRate.linearRampToValueAtTime(0.03, w0 + (b - a));
-        src.start(w0, base + (a - cs)); src.stop(w0 + (b - a));
-      } else src.start(w0, base + (a - cs), b - a);
+        src.start(onFrame(ctx, w0), base + (a - cs)); src.stop(w0 + (b - a));
+      } else if (whole) src.start(ka / sr, (i0 + ka - m) / sr, (kb - ka - 0.25) / sr); // (a quarter frame less: newer browsers round the length up, and k frames came out as k + 1)
+      else src.start(onFrame(ctx, w0), base + (a - cs), b - a);
       src._clip = 1; if (out) track(out, src);
     }
   }
@@ -2493,7 +2514,7 @@ function scheduleClicks(from, to, when, out) {
   for (let k = Math.ceil(beatAt(from) - 1e-6); ; k++) {
     const t = secAtBeat(k); if (t >= to - 1e-6) break; const S = segBy('b0', k);
     const src = ac.createBufferSource(); src.buffer = clickBufs[(k - S.b0) % S.num === 0 ? 0 : 1]; src.connect(clickOut);
-    src.start(when + (t - from)); track(out, src);
+    src.start(onFrame(ac, when + (t - from))); track(out, src);
   }
 }
 const T = { playing: false, srcs: [], timer: null };
@@ -2511,7 +2532,7 @@ function declick() {
 function play() {
   ensureAC(); stopSources(T.playing ? declick() : 0); clearInterval(T.timer);
   if (!LG) return;
-  const live2 = typeof LiveCtx === 'function' && ac instanceof LiveCtx, now = ac.currentTime + (live2 ? ac.lead : 0.05), [la, lb] = loopSec();
+  const live2 = typeof LiveCtx === 'function' && ac instanceof LiveCtx, now = onFrame(ac, ac.currentTime + (live2 ? ac.lead : 0.05)), [la, lb] = loopSec();
   Object.assign(T, { playing: true, t0: now, from: UI.pos, la, lb, loop: P.loop.on && lb - la > 0.05 && UI.pos < lb });
   T.passEnd = T.loop ? lb : Math.max(endSec(), UI.pos) + barSec() * 2;   // song time where this pass ends
   T.passCtx = now - UI.pos;                                               // ctx time = passCtx + songTime (this pass)
@@ -3010,18 +3031,18 @@ function projectBlob() {
 }
 // Ctrl+S: the desktop app writes back to the same file (asks where only the first time); the browser downloads a copy
 async function saveProject(ask) {
-  const blob = projectBlob(), name = safeName(P.name);
+  const blob = projectBlob(), name = safeName(P.name), was = histSnap(); // (an edit made while the file is being written is not in it: it stays 未保存)
   if (window.desktop && window.desktop.saveProject) {
     try {
       const p = await window.desktop.saveProject({ name, bytes: new Uint8Array(await blob.arrayBuffer()), path: UI.filePath, ask: !!ask });
       if (!p) return false;
-      UI.filePath = p; markSaved(); toast('保存しました: ' + p.split(/[\\/]/).pop()); return true;
+      UI.filePath = p; markSaved('保存', was); toast('保存しました: ' + p.split(/[\\/]/).pop()); return true;
     } catch (e) { console.error(e); toast('保存できませんでした: ' + (e.message || e), 5000); return false; }
   }
-  download(blob, name + '.gdaw'); markSaved(); toast('保存しました: ' + name + '.gdaw'); return true;
+  download(blob, name + '.gdaw'); markSaved('保存', was); toast('保存しました: ' + name + '.gdaw'); return true;
 }
 /* saved / unsaved: the title shows ● while there are changes since the last save */
-function markSaved(why = '保存') { UI.savedSnap = histSnap(); updTitle(); if (why && P.tracks.length && typeof histAdd === 'function') histAdd(why); }
+function markSaved(why = '保存', snap) { UI.savedSnap = snap || histSnap(); updTitle(); if (why && P.tracks.length && typeof histAdd === 'function') histAdd(why); }
 let titleQ = false; // right after an edit the title compares the undo step just taken (the same content); questions like 保存していない変更 always look at the song itself
 function isUnsaved() { if (titleQ && hLast && H.pend == null && UI.savedSnap != null) return !histSame(hLast, UI.savedSnap); return UI.savedSnap != null ? !histSame(histSnap(), UI.savedSnap) : P.tracks.length > 0; }
 let titleT = 0;
@@ -3045,16 +3066,20 @@ function srcIdsOf(p) {
   return s;
 }
 async function openProject(file, path) {
-  const ab = await file.arrayBuffer(), v = new DataView(ab);
+  const ab = await file.arrayBuffer(); if (ab.byteLength < 12) { toast('このファイルは中身がないので開けませんでした'); return; }
+  const v = new DataView(ab);
   if (String.fromCharCode(v.getUint8(0), v.getUint8(1), v.getUint8(2), v.getUint8(3)) !== 'GDAW') { toast('UIDAW（Glass DAW）のファイルではありません'); return; }
-  const jl = v.getUint32(8, true);
-  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 12, jl)));
+  // read it completely first: with a cut-off file the open song had already been put away when the error came
+  let meta; const parts = [];
+  try {
+    const jl = v.getUint32(8, true); meta = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 12, jl))); if (!meta.project || !Array.isArray(meta.project.tracks)) throw new Error('no tracks');
+    let o = 12 + jl; for (const s of meta.sources || []) { const l = v.getUint32(o, true); o += 4; if (o + l > ab.byteLength) throw new Error('cut off'); parts.push([s, o, l]); o += l; }
+  } catch (e) { console.warn('open', e); toast('このファイルは壊れているか、途中で切れているので開けませんでした。今の曲はそのままです', 6000); return; }
   toast('開いています…', 60000);
   await histAdd('別の曲を開く前'); pause(); SRC.clear(); await idbClear();
-  let o = 12 + jl;
-  for (const s of meta.sources) { const l = v.getUint32(o, true); o += 4; await addSource(s.name, ab.slice(o, o + l), s.id); o += l; }
+  let lost = 0; for (const [s, o, l] of parts) { try { await addSource(s.name, ab.slice(o, o + l), s.id); } catch (e) { lost++; console.warn('open: sound', s.name, e); } } // (one unreadable sound does not stop the song)
   P = meta.project; H.u = []; H.r = []; UI.pos = 0; UI.selTrack = null;
-  UI.filePath = path || null; afterLoad(); markSaved('開いたとき'); toast('開きました: ' + file.name);
+  UI.filePath = path || null; afterLoad(); markSaved('開いたとき'); toast(lost ? `開きました: ${file.name}（読めない音声が${lost}個ありました）` : '開きました: ' + file.name, lost ? 6000 : undefined);
 }
 
 /* ============ autosave (IndexedDB, backup only) ============ */
@@ -3063,7 +3088,7 @@ function idb() {
   if (!idbP) idbP = new Promise((res, rej) => { const r = indexedDB.open('glass-daw', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
   return idbP;
 }
-async function idbDo(mode, fn) { try { const db = await idb(); return await new Promise((res, rej) => { const tx = db.transaction('kv', mode), st = tx.objectStore('kv'); const r = fn(st); tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error); }); } catch (e) { console.warn('idb', e); return null; } }
+async function idbDo(mode, fn) { try { const db = await idb(); return await new Promise((res, rej) => { const tx = db.transaction('kv', mode), st = tx.objectStore('kv'); const r = fn(st); tx.oncomplete = () => res(r && r.result); tx.onerror = tx.onabort = () => rej(tx.error || new Error('aborted')); }); } catch (e) { console.warn('idb', e); return null; } }
 const idbPut = (k, v) => idbDo('readwrite', st => st.put(v, k));
 const idbGet = k => idbDo('readonly', st => st.get(k));
 // clears the song (project + its audio) but keeps downloaded sounds and your SoundFonts (keys starting with lib:)
@@ -3087,14 +3112,14 @@ async function histAdd(why) {
   if (!P.tracks.length) return; const snap = snapshot();
   const list = await histKeys(); const sg = snap.length + ':' + hashStr(snap);
   if (histSig) { if (histSig === sg) return; } else { const l = list[0] && await idbGet(list[0]); if (l && l.snap === snap) { histSig = sg; return; } }
-  for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); if (s) { await idbPut('src:' + id, { name: s.name, bytes: s.bytes }); savedSrc.add(id); } }
+  for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); if (s && await idbPut('src:' + id, { name: s.name, bytes: s.bytes }) != null) savedSrc.add(id); }
   const t = Date.now(); await idbPut('hist:' + t, { t, why: why || '自動', name: P.name || '無題の曲', tracks: P.tracks.length, snap }); histLast = t; histSig = sg;
   for (const k of list.slice(HIST_MAX - 1)) await idbDo('readwrite', st => st.delete(k));
 }
 async function histRestore(h) {
   await histAdd('戻す前');
   const p = JSON.parse(h.snap); pause();
-  for (const id of srcIdsOf(p)) if (!SRC.has(id)) { const s = await idbGet('src:' + id); if (s) await addSource(s.name, s.bytes, id); }
+  for (const id of srcIdsOf(p)) if (!SRC.has(id)) { const s = await idbGet('src:' + id); if (s) { try { await addSource(s.name, s.bytes, id); } catch (e) { console.warn('restore: sound', s.name, e); } } }
   P = p; H.u = []; H.r = []; afterLoad(); UI.savedSnap = ''; updTitle(); toast(`${new Date(h.t).toLocaleString('ja-JP')} の状態に戻しました（戻す前の状態も履歴に残っています）`, 4000);
 }
 async function openHistory() {
@@ -3124,22 +3149,28 @@ async function keepPending() {
   const j = restorePending; restorePending = null; if (!j) return;
   try { const p = JSON.parse(j); const t = Date.now(); await idbPut('hist:' + t, { t, why: '復元しなかった曲', name: p.name || '無題の曲', tracks: p.tracks.length, snap: j }); } catch (e) {}
 }
-async function autosave() {
-  if (restorePending) { if (!P.tracks.length) return; await keepPending(); }
-  for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); await idbPut('src:' + id, { name: s.name, bytes: s.bytes }); savedSrc.add(id); }
-  await idbPut('project', snapshot());
+let asWarned = 0;
+async function autosave() { // true when the song is really in the backup
+  if (restorePending) { if (!P.tracks.length) return false; await keepPending(); }
+  let ok = true; // (idbPut answers with the key it wrote, or with null when it could not)
+  for (const id of usedSources()) if (!savedSrc.has(id)) { const s = SRC.get(id); if (await idbPut('src:' + id, { name: s.name, bytes: s.bytes }) != null) savedSrc.add(id); else ok = false; }
+  if (await idbPut('project', snapshot()) == null) ok = false;
+  try { localStorage.setItem('gdaw:path', UI.filePath || ''); } catch (e) {} // the file it belongs to, for 復元
+  if (!ok && Date.now() - asWarned > 5 * 60 * 1000) { asWarned = Date.now(); toast('自動バックアップができませんでした。Cドライブの空きが足りないかもしれません。Ctrl+S で保存しておいてください', 9000); }
   if (Date.now() - histLast > HIST_EVERY) { if (!histLast) histLast = Date.now(); else histAdd('自動'); }
+  return ok;
 }
 async function checkRestore() {
   const j = await idbGet('project'); if (!j) return;
   const p = JSON.parse(j); if (!p.tracks || !p.tracks.length) return;
   $('#restoreMsg').textContent = '前回の「' + p.name + '」が残っています。';
   $('#restore').hidden = false; restorePending = j;
+  let asPath = null; try { asPath = localStorage.getItem('gdaw:path') || null; } catch (e) {} // Ctrl+S goes to the same file as before
   $('#restoreYes').onclick = async () => {
     $('#restore').hidden = true; restorePending = null; toast('復元中…', 60000);
     const need = srcIdsOf(p);
-    for (const id of need) { const s = await idbGet('src:' + id); if (s) { await addSource(s.name, s.bytes, id); savedSrc.add(id); } }
-    P = p; H.u = []; H.r = []; afterLoad(); UI.savedSnap = ''; updTitle(); toast('復元しました（ファイルにはまだ保存されていません）', 3000);
+    for (const id of need) { const s = await idbGet('src:' + id); if (s) { try { await addSource(s.name, s.bytes, id); savedSrc.add(id); } catch (e) { console.warn('restore: sound', s.name, e); } } }
+    P = p; H.u = []; H.r = []; UI.filePath = asPath; afterLoad(); UI.savedSnap = ''; updTitle(); toast('復元しました（ファイルにはまだ保存されていません）', 3000);
   };
   $('#restoreNo').onclick = async () => { $('#restore').hidden = true; await keepPending(); await idbClear(); };
   // the page was just switched to a new version (or reloaded to install a fix): the song comes back by itself
@@ -5036,7 +5067,9 @@ function drumVoice(ctx, out, p, pitch, vel, t0, list) {
   const K = KITS[p.kit] || KITS['808'], tn = Math.pow(2, p.tune / 12), dk = p.decay, V = db2g(p.vol) * (0.3 + 0.7 * vel) * 0.8;
   const env = (node, peak, d, a = 0.001) => { const g = gn(ctx, 0); node.connect(g); g.connect(out); g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(peak, t0 + a); g.gain.setTargetAtTime(0, t0 + a, d / 4); return t0 + d * 1.6 + 0.05; };
   const noise = (filtType, f, q, peak, d, a) => { const n = ctx.createBufferSource(); n.buffer = noiseBuffer(ctx.sampleRate); const b = bq(ctx, filtType, f, q); n.connect(b); const e = env(b, peak, d, a); n.start(t0, (pitch * 0.211) % 1.5); n.stop(e); list && track(list, n); };
-  const tone = (type, f0, f1, pd, peak, d, warm) => { const o = ctx.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t0); if (f1) o.frequency.exponentialRampToValueAtTime(f1, t0 + pd); let n = o; if (warm) { const sh = ctx.createWaveShaper(); sh.curve = shaperCurve('tape', warm); n.connect(sh); n = sh; } const e = env(n, peak, d); o.start(t0); o.stop(e); list && track(list, o); };
+  // (the pitch before t0 is set too: the browser reads the first block's pitches from the block's start, so each kick began with a bit
+  // of the default 440 Hz, more or less of it depending on where it fell, and no two sounded alike)
+  const tone = (type, f0, f1, pd, peak, d, warm) => { const o = ctx.createOscillator(); o.type = type; o.frequency.value = f0; o.frequency.setValueAtTime(f0, t0); if (f1) o.frequency.exponentialRampToValueAtTime(f1, t0 + pd); let n = o; if (warm) { const sh = ctx.createWaveShaper(); sh.curve = shaperCurve('tape', warm); n.connect(sh); n = sh; } const e = env(n, peak, d); o.start(t0); o.stop(e); list && track(list, o); };
   const metal = (peak, d, hp = 7000) => {
     const sum = gn(ctx, 0.25), b = bq(ctx, 'highpass', hp, 0.7), b2 = bq(ctx, 'bandpass', 10000, 0.6); sum.connect(b); b.connect(b2); const e = env(b2, peak, d);
     for (const fr of [205.3, 304.4, 369.6, 522.7, 540, 800]) { const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = fr * 1.7 * tn; o.connect(sum); o.start(t0); o.stop(e); list && track(list, o); }
@@ -5075,6 +5108,7 @@ const RCLEN_O = [['1', '音符の長さどおり'], ['0.75', '音符の3/4'], ['
 function playNote(ctx, out, tr, pitch, vel, t0, dur, list) {
   const I = tr.inst; if (!I) return;
   if (t0 < 0 && t0 > -1e-6) t0 = 0; // a note right at the render's start can come out as -1.8e-15 (rounding): AudioParams refuse negative times
+  t0 = onFrame(ctx, t0); // (every hit of a sample sounds the same, wherever it falls between the frames)
   if (tr.rcut && tr.rcut !== 'off' && dur < 15) { // (live playing passes a long dur; its cut happens at key-up)
     const tc = Number(tr.rcut), d = Math.max(0.01, dur * Number(tr.rclen || 1)), t1 = t0 + d, g = gn(ctx, 1);
     g.gain.setValueAtTime(1, t1); g.gain.setTargetAtTime(0, t1, tc / 3); g.gain.setValueAtTime(0, t1 + tc * 3 + 0.005); g.connect(out); out = g;
@@ -5299,7 +5333,14 @@ function openRoll(tr, c) {
   R.dirty = true; if (typeof libsWake === 'function') libsWake(); // you are about to edit it: have its sounds ready
 }
 function closeRoll() { R.open = false; rollEl.hidden = true; UI.dirty = true; }
-function rollClip() { const f = findClip(R.cid); return f && f.c.notes ? f : null; }
+// (the selection is a list of places in the clip's notes: places that are gone, e.g. after an undo, are taken out of it)
+function rollClip() { const f = findClip(R.cid); if (!f || !f.c.notes) return null; for (const i of R.sel) if (i >= f.c.notes.length) R.sel.delete(i); return f; }
+// after undo / redo the same notes stay selected, not whatever now sits at their old places (Delete took the wrong notes)
+function rollKeepSel(fn) {
+  const f = R.open && R.sel.size ? rollClip() : null, n = f ? f.c.notes.length : 0, was = f ? new Set([...R.sel].map(i => JSON.stringify(f.c.notes[i]))) : null;
+  fn(); const g = f && rollClip();
+  if (g && g.c.notes.length !== n) R.sel = new Set(g.c.notes.flatMap((x, i) => was.has(JSON.stringify(x)) ? [i] : []));
+}
 let RW = 0, RHh = 0;
 function rollLayout() {
   if (!R.open) return;
@@ -7518,7 +7559,7 @@ function pitchShifter(ctx, semis, T = 0.05) {
   if (Math.abs(semis) < 1e-3) { i.connect(o); return { i, o }; }
   const B = pshBufs(ctx.sampleRate, Math.pow(2, semis / 12), T), t = ctx.currentTime;
   for (let k = 0; k < 2; k++) {
-    const d = ctx.createDelay(B.A + 0.02), g = gn(ctx, 0); d.delayTime.value = 0.003;
+    const d = dly2(ctx, B.A + 0.02), g = gn(ctx, 0); d.delayTime.value = 0.003;
     const sd = ctx.createBufferSource(); sd.buffer = B.d[k]; sd.loop = true; sd.connect(d.delayTime);
     const sg = ctx.createBufferSource(); sg.buffer = B.g[k]; sg.loop = true; sg.connect(g.gain);
     chain(i, d, g, o); sd.start(t); sg.start(t);
@@ -8646,7 +8687,7 @@ function scheduleVst(ctx, G, from, to, when, out) {
       // or each later window added another copy of the whole rest of the clip on top (louder and louder, and slow)
       else { let s = VST_OFF.get(ctx); if (!s) VST_OFF.set(ctx, s = new Set()); if (s.has(c.id)) continue; s.add(c.id); }
       const src = ctx.createBufferSource(), g = gn(ctx, db2g(tr.inst.p.vol || 0)); src.buffer = b; chain(src, g, clipOut(ctx, c, t.inp));
-      const off = Math.max(0, from - cs); src.start(when + Math.max(0, cs - from), off); src._clip = 1; if (out) track(out, src);
+      const off = Math.max(0, from - cs); src.start(onFrame(ctx, when + Math.max(0, cs - from)), onFrame(ctx, off)); src._clip = 1; if (out) track(out, src);
     }
   }
 }
@@ -8943,7 +8984,7 @@ FX.vst = { n: 'VSTエフェクト（OTT・Vitalなど）', cat: 'VST', p: [n_('m
       lat = s.lat; try { s.node.disconnect(); } catch (e) {} i.connect(s.node); s.node.connect(wet);
     } else i.connect(wet); // no helper (browser) or no plug-in chosen: the sound passes through
     // the dry signal waits as long as the plug-in does, so mixing the two does not comb-filter
-    const dl = ctx.createDelay(1); dl.delayTime.value = lat / ctx.sampleRate; chain(i, dl, dry, o); chain(wet, og, o);
+    const dl = dly2(ctx, 1); dl.delayTime.value = lat / ctx.sampleRate; chain(i, dl, dry, o); chain(wet, og, o);
     const inst = { i, o, set(k, v) {
       if (k === 'mix') { E.S(dry.gain, Math.cos(v * Math.PI / 2) > 0.001 ? 1 - v : 0); E.S(wet.gain, v); }
       else if (k === 'out') E.S(og.gain, db2g(v));
@@ -9029,7 +9070,7 @@ const rtNeeded = () => rtAvail() && (P.tracks.some(rtOn) || allFx().some(vstFxOn
   let maxL = 0; for (const tr of P.tracks) if (tr.type !== 'bus') maxL = Math.max(maxL, pathLat(tr));
   for (const tr of P.tracks) {
     if (tr.type === 'bus') continue; const comp = maxL - pathLat(tr), t = G.tracks.get(tr.id); if (!t || comp <= 0) continue;
-    const d = ctx.createDelay(2); d.delayTime.value = comp / ctx.sampleRate;
+    const d = dly2(ctx, 2); d.delayTime.value = comp / ctx.sampleRate;
     try { t.pre.disconnect(t.auto); } catch (e) {} t.pre.connect(d); d.connect(t.auto);
   }
   G.vstLat = rtLatency(ctx);
@@ -10716,7 +10757,7 @@ FX.tapestop = { n: 'テープストップ（キュルルッと止まる）', cat
   s_('len', '止まるまでの長さ', [['0.5', '半拍'], ['1', '1拍'], ['2', '2拍'], ['4', '1小節（4拍）'], ['8', '2小節']], '2'),
   s_('fade', '最後の音量', [['on', 'すっと消える'], ['off', 'そのまま']], 'on')],
   make(ctx, E, p) {
-    const i = st(ctx), o = gn(ctx), dl = ctx.createDelay(10), g = gn(ctx, 1), s = { bar: 9, len: '2', fade: 'on', ...p };
+    const i = st(ctx), o = gn(ctx), dl = dly2(ctx, 10), g = gn(ctx, 1), s = { bar: 9, len: '2', fade: 'on', ...p };
     chain(i, dl, g, o); dl.delayTime.value = 0;
     let last = null;
     const reset = at => { for (const pr of [dl.delayTime, g.gain]) { try { pr.cancelScheduledValues(at); pr.setValueAtTime(pr === g.gain ? 1 : 0, at); } catch (e) {} } };
@@ -11024,6 +11065,7 @@ const FRZ_JOB = new Map();      // track id -> promise while rendering
 const FRZ_VIEWS = new Map();
 const frzOnlyOf = tm => (tm && FRZ_VIEWS.get(tm)) || null;
 const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 'sends', 'out', 'av', 'frz', 'frzF', 'auto']);
+const FRZ_BEAT = new Set(['ducker', 'tgate', 'tremolo', 'autopan', 'filter', 'vowel']);
 function frzSig(tr) {
   const o = {}; for (const k in tr) if (!FRZ_LIVE_KEYS.has(k)) o[k] = tr[k];
   const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
@@ -11031,7 +11073,9 @@ function frzSig(tr) {
   // 'f2': freezes made before the FRZ_VIEWS fix may hold other tracks too, so they are made again once
   // 'h1': ヒューマナイズ on a drum/pad track: freezes made before notes at a clip's start stopped getting lost are made again
   const hum = tr.inst && (tr.inst.type === 'drums' || tr.inst.type === 'pads') && tr.inst.p.hum > 0;
-  return JSON.stringify([hum ? 'f2h1' : 'f2', o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
+  // 'b1': an effect that moves with the beat came out of time after a pause (fx.js keepAwake): such freezes are made again once
+  const beat = tr.fx && tr.fx.some(f => FRZ_BEAT.has(f.type) && f.on !== false && !(f.type === 'filter' && (f.p.lfo || 'off') === 'off')) || (tr.inst && tr.inst.type === 'synth' && tr.inst.p.lfoT && tr.inst.p.lfoT !== 'off');
+  return JSON.stringify([(hum ? 'f2h1' : 'f2') + (beat ? 'b1' : ''), o, au, P.bpm, P.tempo || null, P.num || 4], function (k, v) { return k === 'state' && typeof v === 'string' && v.length > 256 && typeof vstStateHash === 'function' ? '#' + vstStateHash(this) : v; });
 }
 // Comparing a track with its freeze means writing the whole track out as JSON, and that ran for every track on every
 // scheduling pass (20 times a second), in the plug-in timers and in every header redraw: about a third of all the page's work with a
@@ -12662,9 +12706,11 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     if (this._devLost == null) this._devLost = o.dev_lost || 0; else if (o.dev_lost > this._devLost) { this._devLost = o.dev_lost; try { toast('出力デバイスが切り替わったので、つなぎ直しました'); } catch (e) {} }
     // a plug-in the engine could not call (its instance had stopped streaming in the helper: 13,000 failed blocks = crackle on
     // ui's PC, 2026-12-08) is set up again: the page's tick then sends 'stream' once more. At most every 5 s per plug-in
-    if (o.vst_fail && typeof RT !== 'undefined') {
+    // (these numbers come in o.st: read from o itself, neither this repair nor the clean-up below had ever run)
+    const S = o.st || o;
+    if (S.vst_fail && typeof RT !== 'undefined') {
       const seen = NL2.vf || (NL2.vf = new Map()), now = performance.now();
-      for (const x of o.vst_fail) {
+      for (const x of S.vst_fail) {
         const i = String(x).lastIndexOf(':'), vid = String(x).slice(0, i), n = Number(String(x).slice(i + 1)) || 0, w = seen.get(vid);
         if (!w) { seen.set(vid, { n, at: -1e9 }); continue; }
         if (n > w.n && now - w.at > 5000) {
@@ -12677,7 +12723,7 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     // the engine frees a finished note's nodes when the page's objects for them are garbage-collected (gc ops); an idle page
     // can go a long time without a collection, and thousands of dead nodes piled up in the engine (playback went silent).
     // While stopped, ask for one now and then (main.js starts the page with --expose-gc; a pause here does not touch the audio)
-    if (o.nodes > 3000 && typeof gc === 'function' && !(typeof T !== 'undefined' && T.playing) && performance.now() - (NL2.gcAt || 0) > 20000) {
+    if (S.nodes > 3000 && typeof gc === 'function' && !(typeof T !== 'undefined' && T.playing) && performance.now() - (NL2.gcAt || 0) > 20000) {
       NL2.gcAt = performance.now(); setTimeout(() => { try { if (!T.playing) gc(); } catch (e) {} }, 0);
     }
   }
@@ -13289,7 +13335,7 @@ function confirmWarn(list, canLimit) {
     note.innerHTML = '<b>書き出す前に確認してください</b><ul class="warn"></ul><div class="acts"><button class="no">やめて直す</button>' + (canLimit ? '<button class="lim">リミッターを入れて書き出す</button>' : '') + '<button class="pri yes">このまま保存</button></div>';
     const ul = note.querySelector('ul'); for (const t of list) { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); }
     acts.hidden = true;
-    const done = v => { acts.hidden = false; res(v); };
+    const done = v => { acts.hidden = false; EX_ASK = null; res(v); }; EX_ASK = () => done(false); // (Esc = やめて直す)
     note.querySelector('.yes').onclick = () => done(true);
     note.querySelector('.no').onclick = () => done(false);
     if (canLimit) note.querySelector('.lim').onclick = () => done('limit');
@@ -13303,9 +13349,13 @@ async function renderExport(o) {
   const b = await renderOffline({ ...o, sr: 48000 }), ch = []; for (const d of vstChs(b)) ch.push(await vstResample(d, 48000, o.sr));
   const r = new AudioBuffer({ numberOfChannels: ch.length, length: ch[0].length, sampleRate: o.sr }); ch.forEach((d, c) => r.copyToChannel(d, c)); return r;
 }
+// while a file is being made the window stays: with it closed the song could be edited, and the edits went into the second half of the file.
+// Esc on the question before saving used to leave it unanswered: the export button stayed dead until the next start
+let EX_ASK = null;
+function closeExport() { if (EX_ASK) { EX_ASK(); return; } if ($('#exportGo').disabled) { toast('書き出し中です。終わるまでこのまま待ってね', 3000); return; } $('#exportModal').hidden = true; }
 function openExport() { end(); pause(); exportNote(); $('#exportModal').hidden = false; }
 $('#exportBtn').onclick = openExport;
-$('#exportCancel').onclick = () => $('#exportModal').hidden = true;
+$('#exportCancel').onclick = closeExport;
 $('#exportGo').onclick = async () => {
   const [a, b] = exportRange(); if (b - a <= 0) return;
   const sr = Number(EX.sr), bits = Number(EX.bits), base = safeName($('#pname').value), go = $('#exportGo');
@@ -13356,6 +13406,7 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape' && $('#menu')) { closeMenu(); UI.insertAt = UI.importAt = null; return; }
   if (kbKey(e, true)) { e.preventDefault(); return; }
   if (R.open && !$('#roll').hidden && rollKey(e)) { e.preventDefault(); return; }
+  if (e.key === 'Escape' && !$('#exportModal').hidden) { closeExport(); return; }
   if (e.key === 'Escape') { document.querySelectorAll('.modal').forEach(m => m.hidden = true); return; }
   if (!$('#exportModal').hidden || !$('#helpModal').hidden) return;
   const selTr = P.tracks.find(t => t.id === UI.selTrack);
@@ -13577,7 +13628,7 @@ pane.addEventListener('wheel', e => {
 // switch to a new page version: the song is put in the autosave first and comes back by itself after the reload,
 // so the "保存していない変更があります" question is skipped (only when that save worked)
 async function gdReloadSaved() {
-  try { await autosave(); localStorage.setItem('gdaw:autorestore', String(Date.now())); UI.reloadSaved = true; } catch (e) { console.error(e); }
+  try { if (!(await autosave()) && P.tracks.length) { toast('今の曲をバックアップできなかったので、切り替えませんでした。Ctrl+S で保存してから、もう一度どうぞ', 7000); return; } localStorage.setItem('gdaw:autorestore', String(Date.now())); UI.reloadSaved = true; } catch (e) { console.error(e); }
   window.desktop.reloadPage();
 }
 // updates (Windows app): the newest page is downloaded in the background; it is used from the next start, or now if you say so
