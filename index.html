@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612262330">
+<meta name="gd-build" content="202612271340">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -2401,7 +2401,7 @@ function rebuildLive() {
   // keep playing from where we are. On the native engine the old graph goes silent at once, but the page's clock runs
   // LIVE_AHEAD in front of what is heard: going on from the page's position skipped that stretch, and a drum hit in it was
   // simply gone. So it goes on from the spot that was sounding (not while recording: the take is lined up with the clock)
-  const wasPlaying = T.playing; if (wasPlaying) { UI.pos = heardPos(); stopSources(); }
+  const wasPlaying = T.playing; if (wasPlaying) { UI.pos = heardPos(true); stopSources(); }
   let pool = null;
   if (LG) {
     try { LG.master.fader.disconnect(); } catch (e) {} LG.starters.forEach(s => s.stop && s.stop()); LG.bends.forEach(b => { try { b.stop(); b.disconnect(); } catch (e) {} });
@@ -2547,9 +2547,9 @@ function curPos() {
   if (!T.loop || n < T.firstEnd) return T.from + (n - T.t0);
   return T.la + ((n - T.firstEnd) % (T.lb - T.la));
 }
-function heardPos() {
+function heardPos(delayed) { // delayed: also behind the live plug-ins' delay (every track waits for them; a new graph loses what is still in it)
   const p = curPos(); if (typeof LiveCtx !== 'function' || !(ac instanceof LiveCtx) || (typeof REC !== 'undefined' && REC.on)) return p;
-  return Math.max(T.loop && ac.currentTime >= T.firstEnd ? T.la : T.from, p - LIVE_AHEAD);
+  return Math.max(T.loop && ac.currentTime >= T.firstEnd ? T.la : T.from, p - LIVE_AHEAD - (delayed && LG && LG.vstLat ? LG.vstLat / ac.sampleRate : 0));
 }
 function pause() {
   if (!T.playing) return; UI.pos = curPos(); T.playing = false; stopSources(declick()); clearInterval(T.timer);
@@ -9045,21 +9045,39 @@ function scheduleVstRt(ctx, G, from, to, when) {
   const sr = ctx.sampleRate;
   for (const tr of P.tracks) {
     const s = G.vstInst.get(tr.id); if (!s) continue;
+    if (!s.offline) { const old = (ctx.currentTime - 1) * sr; s.plan = (s.plan || []).filter(x => x.off > old || x.fr > old); }
     for (const c of tr.clips) {
       if (!c.notes || c.mute) continue;
       for (const [t, d, p, v] of vstNotes(tr, c)) {
         let st = c.start + t, len = d;
         if (st < from - 1e-9 && HEAD.chase && HEAD.at != null && isLiveCtx(ctx) && Math.abs(from - HEAD.at) < 1e-9 && st + d > from + 0.1) { len = st + d - from; st = from; } // play started inside a held note
         if (st < from - 1e-9 || st >= to - 1e-9) continue;
-        const fr = (when + (st - from)) * sr; rtNote(s, fr, 1, p, v); rtNote(s, fr + len * sr, 0, p, 0);
+        const fr = (when + (st - from)) * sr;
+        if (s.plan) { if (s.plan.some(x => x.p === p && Math.abs(x.fr - fr) < 3)) continue; s.plan.push({ fr, off: fr + len * sr, p, st: c.start + t, late: st - (c.start + t) }); } // (already sent before an edit, see rtReplan)
+        rtNote(s, fr, 1, p, v); rtNote(s, fr + len * sr, 0, p, 0);
       }
+    }
+  }
+}
+// an edit while the song plays (replan): notes already sent to a live plug-in cannot be taken back, so they stay and are not
+// sent again; a note that is gone, or shorter now, gets its note-off early
+function rtReplan(G, cut) {
+  if (!G || !G.vstInst) return;
+  for (const [id, s] of G.vstInst) {
+    if (!s.plan || !s.plan.length) continue;
+    const sr = s.ctx.sampleRate, at = cut * sr, tr = P.tracks.find(t => t.id === id), now = new Map();
+    if (tr) for (const c of tr.clips) if (c.notes && !c.mute) for (const [t, d, p] of vstNotes(tr, c)) now.set(p + ':' + Math.round((c.start + t) * 1000), d);
+    for (const x of s.plan) {
+      if (x.off <= at) continue; const k = Math.round(x.st * 1000), d = [k, k - 1, k + 1].map(q => now.get(x.p + ':' + q)).find(q => q != null);
+      const off = Math.max(at, x.fr + 1, d == null ? 0 : x.fr + (d - Math.max(0, x.late || 0)) * sr);
+      if (off < x.off - 2) { rtNote(s, off, 0, x.p, 0); x.off = off; if (d == null) x.p = -1; }
     }
   }
 }
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { _sa(ctx, G, from, to, when, out); scheduleVstRt(ctx, G, from, to, when); }; }
 { const _st = stopSources; stopSources = function (at) {
   const r = _st(at);
-  if (typeof LG !== 'undefined' && LG && LG.vstInst) for (const s of LG.vstInst.values()) { s.ev = []; if (s.direct) { s.pend = []; s.node.port.postMessage({ t: 'clr' }); } rtNote(s, 0, 2, 0, 0); }
+  if (typeof LG !== 'undefined' && LG && LG.vstInst) for (const s of LG.vstInst.values()) { s.ev = []; s.plan = []; if (s.direct) { s.pend = []; s.node.port.postMessage({ t: 'clr' }); } rtNote(s, 0, 2, 0, 0); }
   return r;
 }; }
 // playing the keyboard: straight into the live instance
@@ -11026,7 +11044,11 @@ let FRZ_EP = 0; const FRZ_TTL = 1500, FRZ_ST = new WeakMap(), frzTouch = () => {
 // ui's PC 14 plug-ins, ~2 GB at the peak; Kontakt, Virtual Pianist and its UJAM helpers never left). Now they wait, silent
 const FRZ_LOAD = new Set();
 // a frozen track that needs nothing of its own now: it plays its copy, or is about to get it
-const frzRests = tr => { const s = frzState(tr); return s === 'ok' || s === 'load'; };
+const frzRests = tr => { const s = frzState(tr); return (s === 'ok' || s === 'load') && !frzWaits(tr); };
+// a freeze that is finished while the song plays (the auto-freeze had started before play was pressed) is taken up at the next
+// stop: it sounds the same, and swapping it in made a new graph in the middle of the song, with a gap in every track
+const FRZ_WAIT = new Set(); // track ids
+const frzWaits = tr => FRZ_WAIT.has(tr.id) && T.playing;
 function frzState(tr) { // 'off' | 'ok' | 'stale' | 'busy' | 'load' (its copy is being read)
   if (!tr.frz) return 'off'; if (FRZ_JOB.has(tr.id)) return 'busy';
   const f = FRZ.get(tr.id); if (!f) return FRZ_LOAD.has(tr.id) ? 'load' : 'stale';
@@ -11054,7 +11076,7 @@ function frzNeeds(tr) { // what is missing for tr to play live, as functions tha
   return out;
 }
 function frzPlays(tr) { // does the live graph play tr's frozen copy?
-  const s = frzState(tr); if (s === 'ok' || s === 'load') { FRZ_HOLD.delete(tr.id); return true; }
+  const s = frzState(tr); if (s === 'ok' || s === 'load') { FRZ_HOLD.delete(tr.id); return !frzWaits(tr); }
   if (s === 'off' || !FRZ.has(tr.id)) { FRZ_HOLD.delete(tr.id); return false; }
   let h = FRZ_HOLD.get(tr.id); if (h && h.done) return false;
   const need = frzNeeds(tr); if (!h) FRZ_HOLD.set(tr.id, h = { at: performance.now(), done: false });
@@ -11146,7 +11168,7 @@ function frzWith(ctx, fn) { return frzWithV(frzView(ctx), fn); }
   // a freeze is the track before the master: the master fader is applied again when the frozen copy plays
   // (it used to be baked in as well, so with the master at -1 dB a frozen track came out 1 dB quieter)
   if (G && only) { G.frzOnly = only; G.master.fader.gain.value = 1; }
-  if (G && opt && opt.live) G.frzIds = new Set(v ? v.filter((t, i) => t !== P.tracks[i]).map(t => t.id) : []);
+  if (G && opt && opt.live) for (const id of G.frzIds = new Set(v ? v.filter((t, i) => t !== P.tracks[i]).map(t => t.id) : [])) FRZ_WAIT.delete(id);
   return G;
 }; }
 // The live graph is built for a certain set of frozen tracks (G.frzIds): a frozen one has no effects and no live plug-in in
@@ -11160,7 +11182,8 @@ function frzLiveView(ctx, G) {
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWithV(G && G.frzIds ? frzLiveView(ctx, G) : frzView(ctx, G && G.frzOnly), () => _sa(ctx, G, from, to, when, out)); }; }
 { const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzPlays(t) ? (FRZ.has(t.id) ? 'o' : 'w') : '-').join(''); }; }
 function frzWatch() {
-  if (!LG || !LG.frzIds || !(T.playing || FRZ_HOLD.size)) return;
+  if (!LG || !LG.frzIds || !(T.playing || FRZ_HOLD.size || FRZ_WAIT.size)) return;
+  if (!T.playing) for (const id of [...FRZ_WAIT]) { const t = P.tracks.find(x => x.id === id); if (!t || frzState(t) !== 'ok') FRZ_WAIT.delete(id); } // (edited or unfrozen meanwhile)
   if (H.pend != null) { // a knob of a frozen track is being turned: let the track play live so the change is heard (not for drags of clips and notes)
     if (D || AD || (typeof R !== 'undefined' && R.drag)) return;
     const t = P.tracks.find(x => x.id === UI.selTrack), f = t && LG.frzIds.has(t.id) && !FRZ_JOB.has(t.id) && FRZ.get(t.id);
@@ -11209,7 +11232,8 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
     const kept = frzKeep(tr.id, { buf, from, len, sig }); // (copies the samples before anything can let go of them)
-    await frzBreath(); frzInstall(tr.id, { buf, from, len, sig }, kept);
+    await frzBreath(); if (T.playing && LG && LG.frzIds && !LG.frzIds.has(tr.id)) FRZ_WAIT.add(tr.id);
+    frzInstall(tr.id, { buf, from, len, sig }, kept);
     return true;
   })();
   FRZ_JOB.set(tr.id, job);
@@ -11347,11 +11371,13 @@ function shareReverbs() {
   AudioScheduledSourceNode.prototype.start = function (when) { this._gdT = when || 0; return _st.apply(this, arguments); }; }
 function replan() {
   if (!T.playing || !ac || !LG) return;
-  const cut = ac.currentTime + 0.04, songT = cut - T.passCtx, lo = T.loop ? Math.min(T.la, T.from) : T.from;
-  // the planned range has already wrapped into the next loop pass (or something odd): restart from here instead
-  // VST notes already sent to a plug-in that plays live cannot be taken back, so then it restarts from here as before. A frozen
-  // or pre-rendered VST track is only audio: it does not need that (any song with a VST in it used to skip on every edit)
-  if (!(songT >= lo - 1e-6 && songT <= T.done + 1e-6) || (LG.vstInst && LG.vstInst.size)) { UI.pos = curPos(); play(); return; }
+  const cut = ac.currentTime + 0.04;
+  // the plan can already be in the loop's next pass (it runs LOOKAHEAD in front): step back to the pass that is playing
+  for (let k = 0; k < 64 && T.loop && cut < T.passCtx + T.la - 1e-6 && T.passCtx + T.la > T.firstEnd - 1e-6; k++) { T.passCtx -= T.lb - T.la; T.passEnd = T.lb; T.done = T.lb; }
+  const songT = cut - T.passCtx, lo = T.loop ? Math.min(T.la, T.from) : T.from;
+  // something odd (the loop moved away, or play has only just been pressed): start again from the spot that is being heard.
+  // It used to go on from the page's position, LIVE_AHEAD further on, and the hits in between were lost
+  if (!(songT >= lo - 1e-6 && songT <= T.done + 1e-6)) { UI.pos = heardPos(); play(); return; }
   if (typeof VST_STARTED !== 'undefined') VST_STARTED.clear(); // rendered VST clips stop at the cut and go on from there (they may have a new render)
   const keep = [];
   for (const s of T.srcs) {
@@ -11361,6 +11387,9 @@ function replan() {
   }
   T.srcs.length = 0; T.srcs.push(...keep);
   T.done = Math.max(lo, songT);
+  // a plug-in that plays live keeps running: only what changed in its notes is sent. (Any such track, even an empty one, used to
+  // restart the whole song on every edit: 0.15 s was skipped each time, with the hi-hats and claps in it)
+  if (typeof rtReplan === 'function') rtReplan(LG, cut);
   pump();
 }
 

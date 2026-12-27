@@ -1,8 +1,8 @@
 {
- "build": 202612262330,
- "sha256": "50ed73a13cb0fb6f55766a9db5118feb54bc87c62bd984e8b4056ddfd89c43fc",
+ "build": 202612271340,
+ "sha256": "624886d6c04ec657f413b751896d71cbce29d08c6ae440176227d0d5ea33aed9",
  "shell": 2,
- "note": "44.1kHzで書き出しても高音が減らないように／書き出しでVSTの音が抜けないように（フリーズ済みのVSTトラックは再生と同じ音で書き出す）",
+ "note": "音声ファイルやフリーズしたトラックが途中から鳴らなくなるのを直した／再生中に編集しても曲が飛ばないように",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
