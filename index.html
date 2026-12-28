@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612281100">
+<meta name="gd-build" content="202612282000">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -996,6 +996,15 @@ body.autodock #pane.instp{height:min(450px,60vh);max-height:min(450px,60vh);min-
 @media (max-width:1560px){#rState:not([hidden])~#rChord{display:none}}
 /* narrow windows: the piano roll's buttons take a second row instead of hiding behind the close button */
 @media (max-width:1180px){#rbar{flex-wrap:wrap;overflow:visible;gap:6px 8px;padding:6px 48px 6px 12px;position:relative}#rbar #rClose{position:absolute;right:10px;top:6px;box-shadow:none;background:var(--glass-strong)}#rbar>.spacer{display:none}}
+
+/* a send that takes the sound over (filter return): knob + automation button */
+.card.sends .mvs{display:flex;flex-direction:column;align-items:center;gap:3px}
+.card.sends .mvs .sm.on{color:#ffd27a;box-shadow:inset 0 0 0 1px rgba(255,210,122,.6)}
+.card.sends .mvs .knob.auto{opacity:.55;pointer-events:none}
+.card.sends .wide+.wide{margin-top:6px}
+.card.sends.mvall{flex:none}
+.card.sends.mvall .knobs{display:grid;grid-template-rows:repeat(2,auto);grid-auto-flow:column;grid-auto-columns:64px;gap:8px 6px}
+.card.sends .mvs .knob .kl{max-width:62px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -2276,13 +2285,21 @@ function createFx(ctx, f, songPos) {
 // The mixer graph is built from the project: clip -> track input -> insert FX -> fader -> pan -> (sends) -> master FX -> out.
 // It is rebuilt only when its *shape* changes (FX added/removed/switched, routing); knob moves update the live nodes in place.
 let ac = null, LG = null, clickOut = null, clickBufs = null;
-const groupOf = tr => { if (!tr.out || tr.type === 'bus') return null; const g = P.tracks.find(t => t.id === tr.out); return g && g.type === 'bus' ? g : null; };
+// (a group plays into the master; a return may play into a group, never into another return)
+const groupOf = tr => { if (!tr.out || tr.grp) return null; const g = P.tracks.find(t => t.id === tr.out); return g && g !== tr && g.type === 'bus' && (g.grp || tr.type !== 'bus') ? g : null; };
+// a return that takes the sound over instead of adding to it (bus.mv, e.g. the filter return): what a track sends there is missing from its
+// own output, so 100 % = the track plays only through the return, and nothing gets louder. The amount (0..1) is kept in tr.sends like
+// every other send, in dB
+const isMv = b => b.type === 'bus' && !b.grp && !!b.mv;
+const mvAmt = (tr, id) => { const db = (tr.sends || {})[id] ?? -60; return db <= -60 ? 0 : Math.min(1, db2g(db)); };
+const mvDb = a => a <= 0.001 ? -60 : Math.min(0, 20 * Math.log10(a));
+const autoOfMix = k => k === 'vol' || k === 'pan' || k.startsWith('send:'); // automation after a track's effects: never part of a freeze
 function trackGain(tr) {
   const anySolo = P.tracks.some(t => t.solo && (t.type !== 'bus' || t.grp));
   if (tr.mute) return 0;
   if (anySolo && !tr.solo) {
     if (tr.type !== 'bus') { const g = groupOf(tr); if (!(g && g.solo)) return 0; }
-    else if (tr.grp && !P.tracks.some(t => t.out === tr.id && t.solo)) return 0;
+    else if (tr.grp && !P.tracks.some(t => t.out === tr.id && (t.solo || (isMv(t) && P.tracks.some(s => s.solo && (mvAmt(s, t.id) > 0 || autoPts(s, 'send:' + t.id))))))) return 0;
   }
   return autoPts(tr, 'vol') ? 1 : db2g(tr.vol); // automated volume lives on its own gain node
 }
@@ -2324,7 +2341,7 @@ function buildGraph(ctx, { mix = true, toMaster = null, masterFx = true, live = 
   else addFx([], mIn).connect(mFader);
   mFader.connect(ctx.destination);
   G.master = { inp: mIn, fader: mFader, auto: mAuto };
-  const ambSends = [];
+  const ambSends = [], mvs = !toMaster || toMaster.stem ? P.tracks.filter(isMv) : []; // (a bounce or a freeze is the track before its sends)
   for (const tr of P.tracks) {
     const va = autoPts(tr, 'vol'), pa = autoPts(tr, 'pan');
     const inp = st(ctx), pre = gn(ctx), auto = gn(ctx, va ? db2g(autoAt(va, 0)) : 1), fader = gn(ctx, mix ? trackGain(tr) : va ? 1 : db2g(tr.vol)), pan = ctx.createStereoPanner();
@@ -2333,20 +2350,23 @@ function buildGraph(ctx, { mix = true, toMaster = null, masterFx = true, live = 
     // a render of some tracks only (stems, bounce, freeze) feeds the shared room with those tracks only: it used to take
     // every track's room, so each stem (and a solo render of an empty track) carried the whole song's room reverb
     { const r = ambRoom(tr); if (r > 0.001 && (!toMaster || toMaster.has(tr.id))) ambSends.push([pan, r]); }
-    if (toMaster ? toMaster.has(tr.id) : !groupOf(tr)) pan.connect(mIn);
+    let end = pan; const mv = new Map();
+    if (tr.type !== 'bus' && tr.type !== 'lyric') for (const b of mvs) { const pts = autoPts(tr, 'send:' + b.id), a = pts ? clamp(autoAt(pts, 0), 0, 1) : mvAmt(tr, b.id), g = gn(ctx, a), dry = gn(ctx, 1 - a); end.connect(g); end.connect(dry); mv.set(b.id, { g, dry }); end = dry; }
+    if (toMaster ? toMaster.has(tr.id) : !groupOf(tr)) end.connect(mIn);
     const pb = tr.type === 'midi' && autoPts(tr, 'pb'); let bend = null;
     if (pb) { bend = ctx.createConstantSource(); bend.offset.value = autoAt(pb, 0) * 100; bend.start(); G.bends.push(bend); }
     let lfo = null, lfoL = null; const ip = tr.type === 'midi' && tr.inst && tr.inst.type === 'synth' && tr.inst.p;
     if (ip && ip.lfoT && ip.lfoT !== 'off') { lfo = gn(ctx, 1); lfoL = makeLFO(ctx, { songPos }, lfo); lfoL.set(ip.lfoS || 'sine', syncSec(ip.lfoR || '0.5', 1)); const L0 = lfoL; G.starters.push({ start: (w, p) => { L0.free = false; L0.start(w, p); }, stop: w => { L0.free = false; L0.stop(w); } }); const run = gn(ctx, 0); lfo.connect(run); run.connect(mIn); } // (always heard by something, at 0: with no note playing the LFO stood still and came out of time)
-    G.tracks.set(tr.id, { inp, pre, auto, fader, pan, bend, lfo, lfoL, sends: new Map() });
+    G.tracks.set(tr.id, { inp, pre, auto, fader, pan, bend, lfo, lfoL, end, mv, sends: new Map() });
   }
   // grouped tracks play into their group instead of the master (a group itself always goes to the master)
-  if (!toMaster) for (const tr of P.tracks) { const g = groupOf(tr); if (g) G.tracks.get(tr.id).pan.connect(G.tracks.get(g.id).inp); }
+  if (!toMaster) for (const tr of P.tracks) { const g = groupOf(tr); if (g) G.tracks.get(tr.id).end.connect(G.tracks.get(g.id).inp); }
   for (const tr of P.tracks) {
     if (tr.type === 'bus') continue; // returns don't send to returns (no feedback loops)
     const t = G.tracks.get(tr.id);
+    for (const [bus, m] of t.mv) m.g.connect(G.tracks.get(bus).inp);
     for (const [bus, db] of Object.entries(tr.sends || {})) {
-      const b = G.tracks.get(bus); if (!b || db <= -60) continue;
+      const b = G.tracks.get(bus); if (!b || db <= -60 || t.mv.has(bus) || P.tracks.some(x => x.id === bus && isMv(x))) continue;
       const g = gn(ctx, db2g(db)); t.pan.connect(g); g.connect(b.inp); t.sends.set(bus, g);
     }
   }
@@ -2361,7 +2381,7 @@ function buildGraph(ctx, { mix = true, toMaster = null, masterFx = true, live = 
 }
 function graphSig() {
   const fxSig = l => l.map(f => [f.id, f.type, f.on, FX[f.type] ? FX[f.type].p.filter(p => p.rb).map(p => f.p[p.k]) : 0]);
-  return JSON.stringify([P.bpm, P.master.fx.map(f => fxSig([f])), Object.keys(P.master.auto || {}).filter(k => P.master.auto[k] && P.master.auto[k].length), P.tracks.map(t => [t.id, t.type, fxSig(t.fx), Object.keys(t.sends || {}).filter(k => t.sends[k] > -60), Object.keys(t.auto || {}).filter(k => t.auto[k] && t.auto[k].length), t.out || '', t.inst && t.inst.type === 'synth' ? [t.inst.p.lfoT, t.inst.p.lfoR, t.inst.p.lfoS] : 0, Math.round(ambRoom(t) * 100)])]);
+  return JSON.stringify([P.bpm, P.master.fx.map(f => fxSig([f])), Object.keys(P.master.auto || {}).filter(k => P.master.auto[k] && P.master.auto[k].length), P.tracks.map(t => [t.id, t.type, fxSig(t.fx), isMv(t), Object.keys(t.sends || {}).filter(k => t.sends[k] > -60 && !P.tracks.some(b => b.id === k && isMv(b))), Object.keys(t.auto || {}).filter(k => t.auto[k] && t.auto[k].length), t.out || '', t.inst && t.inst.type === 'synth' ? [t.inst.p.lfoT, t.inst.p.lfoR, t.inst.p.lfoS] : 0, Math.round(ambRoom(t) * 100)])]);
 }
 let liveSig = '';
 // the metronome waits as long as the music does: compressors and limiters on the master (and real-time VSTs)
@@ -2416,7 +2436,7 @@ function rebuildLive() {
     // cut every old wire so carried-over effects only hear the new graph
     const cut = n => { if (n) try { n.disconnect(); } catch (e) {} };
     for (const inst of LG.fx.values()) cut(inst.o);
-    for (const t of LG.tracks.values()) { [t.inp, t.pre, t.auto, t.fader, t.pan].forEach(cut); t.sends.forEach(cut); }
+    for (const t of LG.tracks.values()) { [t.inp, t.pre, t.auto, t.fader, t.pan].forEach(cut); t.sends.forEach(cut); t.mv.forEach(m => { cut(m.g); cut(m.dry); }); }
     cut(LG.master.inp); pool = LG.fx;
   }
   LG = buildGraph(ac, { live: true, pool });
@@ -2448,6 +2468,7 @@ function syncMix() {
     t.fader.gain.setTargetAtTime(trackGain(tr), now, 0.008);
     if (!autoPts(tr, 'pan')) t.pan.pan.setTargetAtTime(tr.pan, now, 0.008);
     for (const [bus, g] of t.sends) g.gain.setTargetAtTime(db2g((tr.sends || {})[bus] ?? -60), now, 0.01);
+    for (const [bus, m] of t.mv) if (!autoPts(tr, 'send:' + bus)) { const a = mvAmt(tr, bus); m.g.gain.setTargetAtTime(a, now, 0.01); m.dry.gain.setTargetAtTime(1 - a, now, 0.01); }
   }
   LG.master.fader.gain.setTargetAtTime(masterGain(), now, 0.01);
 }
@@ -2685,6 +2706,7 @@ const safeName = s => (s || '無題').replace(/[\\/:*?"<>|]+/g, '_').trim() || '
 const AUTO_VOL = { k: 'vol', l: '音量', min: -60, max: 6, def: 0, u: 'dB' };
 const AUTO_PAN = { k: 'pan', l: 'パン', min: -1, max: 1, def: 0, u: '' };
 const AUTO_PB = { k: 'pb', l: 'ピッチベンド', min: -12, max: 12, def: 0, u: '半音' };
+const AUTO_SEND = { k: 'send', l: '送る量', min: 0, max: 1, def: 0, u: '%' };
 const AUTO_DT = 1 / 60; // automation is written to the audio params as ramps at this resolution
 
 function autoPts(tr, key) { const a = tr && tr.auto && tr.auto[key]; return a && a.length ? a : null; }
@@ -2717,13 +2739,14 @@ function autoCaps(type) {
 function autoParams(tr) {
   const out = [{ key: 'vol', def: AUTO_VOL, name: '音量' }];
   if (tr !== P.master) out.push({ key: 'pan', def: AUTO_PAN, name: 'パン' });
+  if (tr !== P.master && tr.type !== 'bus') for (const b of P.tracks) if (isMv(b)) out.push({ key: 'send:' + b.id, def: AUTO_SEND, name: '「' + b.name + '」へ送る量' });
   if (tr.type === 'midi' && tr.inst && !isDrumInst(tr.inst)) out.push({ key: 'pb', def: AUTO_PB, name: 'ピッチベンド' });
   for (const f of tr.fx) { if (!FX[f.type]) continue; for (const p of autoCaps(f.type)) out.push({ key: `fx:${f.id}:${p.k}`, def: p, name: FX[f.type].n + '：' + p.l, f }); }
   return out;
 }
 function autoDef(tr, key) { const a = autoParams(tr).find(x => x.key === key); return a ? a.def : null; }
 function autoBase(tr, key) { // the value the knob has when nothing is automated
-  if (key === 'vol') return tr.vol; if (key === 'pan') return tr.pan; if (key === 'pb') return 0;
+  if (key === 'vol') return tr.vol; if (key === 'pan') return tr.pan; if (key === 'pb') return 0; if (key.startsWith('send:')) return mvAmt(tr, key.slice(5));
   const [, id, k] = key.split(':'); const f = tr.fx.find(x => x.id === id); return f ? f.p[k] : 0;
 }
 const autoN = (d, v) => clamp(d.log ? Math.log(v / d.min) / Math.log(d.max / d.min) : (v - d.min) / (d.max - d.min), 0, 1);
@@ -2748,6 +2771,7 @@ function autoTargets(G, tr, key) {
   const t = G.tracks.get(tr.id); if (!t) return null;
   if (key === 'vol') return v => [[t.auto.gain, db2g(v)]];
   if (key === 'pan') return v => [[t.pan.pan, clamp(v, -1, 1)]];
+  if (key.startsWith('send:')) { const m = t.mv && t.mv.get(key.slice(5)); return m ? v => { const a = clamp(v, 0, 1); return [[m.g.gain, a], [m.dry.gain, 1 - a]]; } : null; }
   if (key === 'pb') return v => t.bend ? [[t.bend.offset, v * 100]] : [];
   const [, id, k] = key.split(':'), inst = G.fx.get(id); if (!inst || !inst.E) return null;
   return v => { inst.E.cap = []; try { inst.set(k, v); } catch (e) {} const c = inst.E.cap || []; inst.E.cap = null; return c; };
@@ -2780,9 +2804,11 @@ function autoPark(at, pos) {
 // keys of effects that were deleted are dropped; duplicated tracks get their keys renamed
 function autoClean(tr) {
   if (tr.out && !P.tracks.some(g => g.id === tr.out && g.type === 'bus')) delete tr.out;
+  const noBus = k => k && k.startsWith('send:') && !P.tracks.some(b => b.id === k.slice(5) && isMv(b)); if (noBus(tr.av)) tr.av = 'vol';
   if (!tr.auto) return;
   for (const key of Object.keys(tr.auto)) {
-    if (key.startsWith('fx:') && !tr.fx.some(f => f.id === key.split(':')[1])) delete tr.auto[key];
+    if (noBus(key)) delete tr.auto[key];
+    else if (key.startsWith('fx:') && !tr.fx.some(f => f.id === key.split(':')[1])) delete tr.auto[key];
     else if (!tr.auto[key] || !tr.auto[key].length) delete tr.auto[key];
   }
   if (tr.av && tr.av.startsWith('fx:') && !tr.fx.some(f => f.id === tr.av.split(':')[1])) tr.av = 'vol';
@@ -3270,7 +3296,7 @@ function trackIcon(tr) {
 function trackKindName(tr) { return tr.grp ? 'グループ' : { audio: 'オーディオ（声・録音・WAV）', midi: '楽器（MIDI）', bus: 'リターン' }[tr.type] || ''; }
 function trackSub(tr) {
   const g = groupOf(tr), pre = g ? '→' + g.name + '　' : '';
-  if (tr.type === 'audio') return pre + 'オーディオ'; if (tr.type === 'bus') return tr.grp ? 'グループ（' + P.tracks.filter(t => t.out === tr.id).length + 'トラック）' : 'リターン';
+  if (tr.type === 'audio') return pre + 'オーディオ'; if (tr.type === 'bus') return tr.grp ? 'グループ（' + P.tracks.filter(t => t.out === tr.id).length + 'トラック）' : pre + 'リターン';
   const I = tr.inst; if (!I) return pre; const p = I.p || {};
   if (I.type === 'rec') return pre + (p.lib === 'piano' ? 'グランドピアノ' : p.lib === 'kit' ? (p.font === 'gd' && typeof GD_KITS !== 'undefined' ? (GD_KITS.find(x => x[0] === Number(p.prog)) || [0, '生ドラム'])[1] : 'ドラムキット') : (p.font === 'gx' && typeof GX_LIST !== 'undefined' ? (GX_LIST.find(x => x[0] === Number(p.prog)) || [0, '追加音源'])[1] : p.font === 'gb' && typeof GB_LIST !== 'undefined' ? (GB_LIST.find(x => x[0] === Number(p.prog)) || [0, 'ブラス'])[1] : p.font && p.font.startsWith('u:') ? p.font.slice(2) : (GM_NAMES[p.prog] || '楽器')));
   if (I.type === 'synth') return pre + (SYN_PRESETS[p.preset] || ['シンセ'])[0];
@@ -3786,6 +3812,7 @@ function renderFxPane(tr) {
   pedalboard(pane, tr.fx, tr, tr.name, '音量・パン');
   pane.appendChild(addFxButton(tr.fx));
   if (tr.type !== 'bus') pane.appendChild(sendsCard(tr));
+  else if (isMv(tr)) pane.appendChild(mvCard(tr));
 }
 /* 楽器 panel: the sound, its settings, and a big on-screen keyboard (BandLab's Instrument view) */
 function renderInstPane(tr) {
@@ -3864,11 +3891,25 @@ function renderMixer() {
   pane.appendChild(m);
 }
 const MIXM = new Map();
+// how much of a track goes through a filter return instead of straight out: a knob, and a button for its automation line
+function mvKnob(tr, b, label) {
+  const key = 'send:' + b.id, on = !!autoPts(tr, key), k = knob({ k: 'mvs', l: label, min: 0, max: 1, def: 0, u: '%' }, on ? autoAt(autoPts(tr, key), UI.pos || 0) : mvAmt(tr, b.id), v => { begin(); tr.sends[b.id] = mvDb(v); syncGraph(); }, () => end({ live: true }));
+  k.querySelector('.kl').textContent = label; k.title = on ? '送る量は線（オートメーション）で動いています。∿ で編集できます' : `「${tr.name}」の音を、どれだけ「${b.name}」に通すか（100% = 全部通す）。通した分は元の音から減ります`; if (on) k.classList.add('auto');
+  const w = el('div', 'mvs'); w.appendChild(k); const l = el('button', 'sm' + (tr.av === key ? ' on' : ''), '∿'); l.title = '送る量を、曲の途中で線で動かす（線はトラックの上に出ます）';
+  l.onclick = () => { act(() => { tr.av = tr.av === key ? null : key; }, { live: true }); renderHeads(); renderInsp(); UI.dirty = true; }; w.appendChild(l); return w;
+}
+// on the filter return itself: every track's knob in one place
+function mvCard(b) {
+  const c = el('div', 'card sends mvall'), body = el('div', 'knobs'); c.appendChild(el('header', '', '<span class="nm">ここに通す量（トラックごと）</span>')); c.appendChild(body);
+  for (const t of P.tracks) if (t.type === 'audio' || t.type === 'midi') body.appendChild(mvKnob(t, b, t.name));
+  return c;
+}
 function sendsCard(tr) {
   const c = el('div', 'card sends'), hd = el('header', '', '<span class="nm">センド</span>'); c.appendChild(hd);
   const body = el('div', 'knobs'); c.appendChild(body);
-  const buses = P.tracks.filter(t => t.type === 'bus');
+  const buses = P.tracks.filter(t => t.type === 'bus' && (t.id !== tr.out || (tr.sends[t.id] ?? -60) > -60)); // (its own group already gets the whole sound)
   for (const b of buses) {
+    if (isMv(b)) { body.appendChild(mvKnob(tr, b, b.name)); continue; }
     const pd = { k: 's', l: b.name, min: -60, max: 6, def: -12, u: 'dB' };
     body.appendChild(knob(pd, tr.sends[b.id] ?? -60, v => { begin(); tr.sends[b.id] = v; syncGraph(); }, () => end({ live: true })));
   }
@@ -3876,7 +3917,18 @@ function sendsCard(tr) {
   add.title = 'リバーブやディレイを共有するためのトラック（リターン）を作り、そこへ送ります';
   add.onclick = () => act(() => { const b = newTrack('リターン（リバーブ）', 'bus'); b.fx.push(newFx('reverb', { mix: 1 })); tr.sends[b.id] = -12; });
   c.appendChild(add);
+  const fl = el('button', 'wide', '＋フィルターのリターンを作る');
+  fl.title = 'ほかのトラックからも送れるフィルターを作ります。送った分は元の音から減るので、二重に鳴りません';
+  fl.onclick = () => act(() => { const b = newFilterReturn(tr); tr.sends[b.id] = 0; toast(`「${tr.name}」のすぐ下に「${b.name}」を作りました。そこの FX で、ほかのトラックの通す量もまとめて決められます`, 6000); });
+  c.appendChild(fl);
   return c;
+}
+// a filter that tracks are sent to. It plays where the track that asked for it plays (its group), so the group's effects still reach the sound
+function newFilterReturn(from) {
+  const n = P.tracks.filter(isMv).length, b = newTrack('フィルター' + (n ? ' ' + (n + 1) : ''), 'bus'); b.mv = true; b.color = '#5cc8b8'; b.fx.push(newFx('filter', { type: 'lowpass', f: 800 }));
+  if (from) { P.tracks.splice(P.tracks.indexOf(b), 1); P.tracks.splice(P.tracks.indexOf(from) + 1, 0, b); } // right under the track it was made from
+  const g = from ? groupOf(from) : null, outs = new Set(P.tracks.filter(t => t.type === 'audio' || t.type === 'midi').map(t => t.out || '')); if (g && g.grp) b.out = g.id; else if (!from && outs.size === 1) { const o = P.tracks.find(t => t.id === [...outs][0]); if (o && o.grp) b.out = o.id; }
+  return b;
 }
 
 /* ============ clip edit ops ============ */
@@ -4011,7 +4063,7 @@ function draw() {
     c.fillStyle = 'rgba(255,255,255,.07)'; c.fillRect(0, y + TH - 1, W, 1);
     if (!tr.clips.length && (tr.type === 'midi' || tr.type === 'audio') && !(REC.on && REC.tr === tr)) { c.fillStyle = 'rgba(243,246,255,.26)'; c.font = '12px ' + FONT; c.textBaseline = 'middle'; c.fillText(tr.type === 'midi' ? 'ダブルクリックでMIDIクリップを作って打ち込む（右クリックでメニュー）' : 'WAVをここにドロップ／ダブルクリックでファイルを選ぶ', 14, y + TH / 2); }
     if (tr.type === 'lyric' && !tr.clips.length) { c.fillStyle = 'rgba(243,246,255,.3)'; c.font = '12px ' + FONT; c.textBaseline = 'middle'; c.fillText('ダブルクリックで歌詞を書く／右クリック →「歌詞をまとめて流し込む」で一気に並べる', 14, y + TH / 2); }
-    if (tr.type === 'bus') { c.fillStyle = 'rgba(0,0,0,.18)'; c.fillRect(0, y, W, TH - 1); c.fillStyle = 'rgba(243,246,255,.3)'; c.font = '12px ' + FONT; c.textBaseline = 'middle'; c.fillText(tr.grp ? `グループ：${P.tracks.filter(t => t.out === tr.id).map(t => t.name).join('・') || '（まだ空です。トラックの ⋯ →「グループに入れる」）'} の音をまとめて、音量とエフェクトをかけます` : 'リターン：ほかのトラックの「センド」から音を受け取ります', 14, y + TH / 2); }
+    if (tr.type === 'bus') { c.fillStyle = 'rgba(0,0,0,.18)'; c.fillRect(0, y, W, TH - 1); c.fillStyle = 'rgba(243,246,255,.3)'; c.font = '12px ' + FONT; c.textBaseline = 'middle'; c.fillText(tr.grp ? `グループ：${P.tracks.filter(t => t.out === tr.id).map(t => t.name).join('・') || '（まだ空です。トラックの ⋯ →「グループに入れる」）'} の音をまとめて、音量とエフェクトをかけます` : isMv(tr) ? '各トラックの「FX」→「センド」のつまみで、ここを通す量を決めます（音の変わり方は、このトラックの FX のフィルターで）' : 'リターン：ほかのトラックの「センド」から音を受け取ります', 14, y + TH / 2); }
   });
   // grid
   const gridBottom = P.tracks.length ? Math.min(Hh, laneY(P.tracks.length) + TH) : RULER, SG = tmap();
@@ -6617,6 +6669,7 @@ function showAddTrack() {
     ['VSTプラグイン（Serum・Vitalなど・Windows版）', () => { UI.insertAt = null; addVstTrack(); }],
     ['グループ（トラックをまとめる）', () => act(() => { UI.selTrack = newGroup().id; toast('トラックの ⋯ メニュー →「グループに入れる」でまとめられます', 3500); })],
     ['リターン（リバーブを共有）', () => act(() => { const b = newTrack('リターン（リバーブ）', 'bus'); b.fx.push(newFx('reverb', { mix: 1 })); UI.selTrack = b.id; UI.tab = 'fx'; })],
+    ['リターン（フィルターを共有）', () => act(() => { const b = newFilterReturn(null); UI.selTrack = b.id; UI.tab = 'fx'; toast('トラックの「FX」→「センド」のつまみで、このフィルターに通す量を決められます', 5000); })],
   ]) { const b = el('button', '', ''); b.textContent = l; b.onclick = () => go(fn); other.appendChild(b); }
   m.querySelector('.bx').onclick = close;
   m.addEventListener('pointerdown', e => { if (e.target === m) close(); });
@@ -6975,6 +7028,7 @@ async function bounceTrack(tr) {
     const t = newTrack(tr.name + '（オーディオ）'); P.tracks.splice(P.tracks.indexOf(t), 1); P.tracks.splice(P.tracks.indexOf(tr) + 1, 0, t);
     Object.assign(t, { vol: tr.vol, pan: tr.pan, color: tr.color, sends: { ...(tr.sends || {}) } }); if (tr.out) t.out = tr.out;
     if (keep.av || keep.ap) { t.auto = {}; if (keep.av) t.auto.vol = keep.av.map(p => ({ ...p })); if (keep.ap) t.auto.pan = keep.ap.map(p => ({ ...p })); }
+    for (const k in tr.auto || {}) if (k.startsWith('send:')) (t.auto = t.auto || {})[k] = tr.auto[k].map(p => ({ ...p }));
     t.clips.push({ id: uid(), src: s.id, name: tr.name, start: from, offset: 0, len, gain: 0, fi: 0, fo: 0, rev: false });
     tr.mute = true; UI.selTrack = t.id;
   });
@@ -11071,7 +11125,7 @@ const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 's
 const FRZ_BEAT = new Set(['ducker', 'tgate', 'tremolo', 'autopan', 'filter', 'vowel']);
 function frzSig(tr) {
   const o = {}; for (const k in tr) if (!FRZ_LIVE_KEYS.has(k)) o[k] = tr[k];
-  const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
+  const au = {}; for (const k in tr.auto || {}) if (!autoOfMix(k)) au[k] = tr.auto[k];
   // a VST's state can be ~550k chars: sign it by its (memoized) hash
   // 'f2': freezes made before the FRZ_VIEWS fix may hold other tracks too, so they are made again once
   // 'h1': ヒューマナイズ on a drum/pad track: freezes made before notes at a clip's start stopped getting lost are made again
@@ -11141,7 +11195,7 @@ let FRZ_HIST = null, frzInEnd = false; // only inside end(): there the step in h
 }; }
 { const _s = syncGraph; syncGraph = function () { frzTouch(); return _s.apply(this, arguments); }; }
 function frzStandIn(tr, f, pre = 'frz:') {
-  const auto = {}; if (tr.auto) { if (tr.auto.vol) auto.vol = tr.auto.vol; if (tr.auto.pan) auto.pan = tr.auto.pan; }
+  const auto = {}; for (const k in tr.auto || {}) if (autoOfMix(k)) auto[k] = tr.auto[k];
   const clip = (id, buf, start, len) => {
     if (!SRC.has(id) || SRC.get(id).buf !== buf) SRC.set(id, { id, name: tr.name + '（フリーズ）', bytes: null, buf, rev: null, peaks: null });
     return { id, src: id, name: tr.name, start, offset: 0, len, gain: 0, fi: 0, fo: 0, rev: false, ring: pre === 'frzx:' };
@@ -11256,7 +11310,7 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     const keys = new Set(tr.fx.map(f => f.p && f.p.key).filter(Boolean));
     // the render sees neutral stand-ins (fader at 0 dB, centred, unmuted) instead of changing the real track: a long
     // render used to leave the live track at 0 dB (louder) and unmuted for as long as it took
-    const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
+    const au = {}; for (const k in tr.auto || {}) if (!autoOfMix(k)) au[k] = tr.auto[k];
     const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
     for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
     let buf, cuts = 0;
@@ -11797,6 +11851,7 @@ function songEndSec() {
     const t = newTrack(tr.name + '（オーディオ）'); P.tracks.splice(P.tracks.indexOf(t), 1); P.tracks.splice(P.tracks.indexOf(tr) + 1, 0, t);
     Object.assign(t, { vol: tr.vol, pan: tr.pan, color: tr.color, sends: { ...(tr.sends || {}) } }); if (tr.out) t.out = tr.out;
     if (keep.av || keep.ap) { t.auto = {}; if (keep.av) t.auto.vol = keep.av.map(p => ({ ...p })); if (keep.ap) t.auto.pan = keep.ap.map(p => ({ ...p })); }
+    for (const k in tr.auto || {}) if (k.startsWith('send:')) (t.auto = t.auto || {})[k] = tr.auto[k].map(p => ({ ...p }));
     t.clips.push({ id: uid(), src: s.id, name: tr.name, start, offset: start, len, gain: 0, fi: 0, fo: 0, rev: false });
     tr.mute = true; UI.selTrack = t.id;
   });
@@ -12298,6 +12353,7 @@ function natWhy(tr) {
   if (tr.type === 'lyric') return '';
   const fxBad = (tr.fx || []).find(f => f.on && f.type !== 'vst');
   if (fxBad) return '内蔵エフェクト（' + ((FX[fxBad.type] && FX[fxBad.type].n) || fxBad.type) + '）';
+  if (tr.type === 'bus' && tr.mv) return 'フィルターのリターン';
   if (Object.keys(tr.auto || {}).some(k => k !== 'vol' && k !== 'pan' && tr.auto[k] && tr.auto[k].length)) return 'エフェクトのオートメーション';
   if (tr.type === 'bus') return '';
   if (typeof ambRoom === 'function' && ambRoom(tr) > 0.001) return '楽器のルーム';
@@ -12422,7 +12478,7 @@ async function nativeRender({ from, to, tail = 0, sr }) {
 // a full-mix export goes through the engine when it is switched on; anything wrong and the old path makes the file instead
 { const _ro = renderOffline; NAT.ro = _ro; renderOffline = async function (o) {
   const ex = document.getElementById('exportModal'), isMix = !!(ex && !ex.hidden) && o.mix !== false && !o.toMaster && o.masterFx !== false && !frzOnlyOf(o.toMaster);
-  if (!isMix || !natOn() || !natAvail()) return _ro(o);
+  if (!isMix || !natOn() || !natAvail() || P.tracks.some(isMv)) return _ro(o); // (this engine has no sends that take the sound over)
   try { const t0 = performance.now(); const b = await nativeRender(o); console.log('native export', ((performance.now() - t0) / 1000).toFixed(1) + ' s'); return b; }
   catch (e) { console.warn('native export', e); libStatus(''); toast('新しいエンジンでは書き出せなかったので、今までの方法で書き出します（' + e.message + '）', 7000); return _ro(o); }
 }; }
@@ -13433,10 +13489,10 @@ $('#exportGo').onclick = async () => {
     } else {
       let dir = null;
       if (window.desktop && window.desktop.pickDir) { dir = await window.desktop.pickDir({ title: 'ステムの保存先フォルダ' }); if (!dir) { $('#exportNote').textContent = '保存をキャンセルしました。'; go.disabled = false; return; } }
-      const trs = P.tracks.filter(t => t.type !== 'lyric').filter(t => t.clips.length || (t.type === 'bus' && P.tracks.some(s => (s.sends || {})[t.id] > -60)));
+      const trs = P.tracks.filter(t => t.type !== 'lyric').filter(t => t.clips.length || (t.type === 'bus' && P.tracks.some(s => (s.sends || {})[t.id] > -60 || autoPts(s, 'send:' + t.id))));
       for (let i = 0; i < trs.length; i++) {
         $('#exportNote').textContent = `ステム ${i + 1}/${trs.length}「${trs[i].name}」を書き出し中…`;
-        const buf = await renderExport({ from: a, to: b, tail: Number(EX.tail), mix: false, toMaster: new Set([trs[i].id]), masterFx: false, sr });
+        const buf = await renderExport({ from: a, to: b, tail: Number(EX.tail), mix: false, toMaster: Object.assign(new Set([trs[i].id]), { stem: true }), masterFx: false, sr });
         const mp3 = EX.fmt === 'mp3', nm = `${base}_${String(i + 1).padStart(2, '0')}_${safeName(trs[i].name)}.${mp3 ? 'mp3' : 'wav'}`;
         if (dir) { const w = mp3 ? await encodeMp3(buf, 320) : encodeWav(buf, bits); await window.desktop.writeIn({ dir, name: nm, bytes: new Uint8Array(await w.arrayBuffer()) }); }
         else { download(mp3 ? await encodeMp3(buf, 320) : encodeWav(buf, bits), nm); await new Promise(r => setTimeout(r, 400)); }
