@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612280939">
+<meta name="gd-build" content="202612281100">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8623,7 +8623,7 @@ async function vstUseFreezes(sr) {
   if (typeof frzState !== 'function') return;
   for (const tr of P.tracks) {
     if (tr.type === 'bus' || !tr.frz || !(vstHasPlug(tr) || tr.fx.some(vstFxOn)) || frzState(tr) !== 'ok') continue;
-    const f = await vstFrzCopy(tr, sr); if (f) VSTX.set(tr.id, f);
+    const f = await vstFrzCopy(tr, sr); if (f) VSTX.set(tr.id, f); if (f && FRZ.get(tr.id).cuts) VST.lastBad.push(tr.name); // (notes cut short, and a new freeze did not help: the user is told)
   }
 }
 async function vstFrzCopy(tr, sr = 0) {
@@ -11259,28 +11259,36 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     const au = {}; for (const k in tr.auto || {}) if (k !== 'vol' && k !== 'pan') au[k] = tr.auto[k];
     const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
     for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
-    let buf;
+    let buf, cuts = 0;
     const key = new Set([tr.id]); FRZ_VIEWS.set(key, view);
     try {
       buf = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
       // sample-streaming plug-ins (Virtual Pianist VOGUE) can cut held notes short when the PC was busy while rendering:
       // check the freeze itself, and make it again (with fresh plug-in renders) while that finds fewer cuts
+      // Cuts that come back at the same places are the sound itself. What is left after that is remembered (cuts): such a freeze is
+      // made again later, when the PC is quiet, and before an export (autofrz.js)
       const vn = frzVstNotes(tr, from); await frzBreath();
-      if (vn) for (let k = 0, flaws = x => [...vstVoiceCuts(x, vn), ...vstMissed(x, vn)], cuts = flaws(buf); cuts.length && k < 2; k++) {
-        console.warn('freeze: held notes cut short at', cuts.map(t => (from + t).toFixed(2)).join(', '), 's, rendering again', tr.name);
-        for (const c of tr.clips) if (c.notes) { const vk = vstKey(tr, c); VST.bufs.delete(vk); VST.retry.set(vk, 1); }
-        await new Promise(res => setTimeout(res, 2000));
-        const b2 = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate });
-        const c2 = flaws(b2); if (c2.length >= cuts.length) break;
-        buf = b2; cuts = c2; if (!quiet) toast(`「${tr.name}」の音切れを見つけたので、フリーズを作り直しました`, 4000);
+      if (vn) {
+        let last = frzFlaws(buf, vn); cuts = last.length;
+        for (let k = 0; cuts && k < 4; k++) {
+          console.warn('freeze: held notes cut short at', last.map(t => (from + t).toFixed(2)).join(', '), 's, rendering again', tr.name);
+          for (const c of tr.clips) if (c.notes) { const vk = vstKey(tr, c); VST.bufs.delete(vk); VST.retry.set(vk, 1); }
+          await new Promise(res => setTimeout(res, 2000 << k));
+          if (quiet && (T.playing || REC.on)) break; // (not while the song plays: the rest is done later)
+          const b2 = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate }), c2 = frzFlaws(b2, vn);
+          const same = c2.length === last.length && c2.every((t, i) => t === last[i]); last = c2;
+          if (c2.length < cuts) { buf = b2; if (!quiet) toast(`「${tr.name}」の音切れを見つけたので、フリーズを作り直しました`, 4000); cuts = c2.length; }
+          if (same) { cuts = 0; break; }
+        }
       }
     } finally { FRZ_VIEWS.delete(key); }
     await frzBreath(); let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
-    const kept = frzKeep(tr.id, { buf, from, len, sig }); // (copies the samples before anything can let go of them)
+    const was = FRZ.get(tr.id); if (cuts && was && was.sig === sig && was.cuts && was.cuts <= cuts) return true; // no better than the one there is
+    const kept = frzKeep(tr.id, { buf, from, len, sig, cuts }); // (copies the samples before anything can let go of them)
     await frzBreath(); if (T.playing && LG && LG.frzIds && !LG.frzIds.has(tr.id)) FRZ_WAIT.add(tr.id);
-    frzInstall(tr.id, { buf, from, len, sig }, kept);
+    frzInstall(tr.id, { buf, from, len, sig, cuts }, kept);
     return true;
   })();
   FRZ_JOB.set(tr.id, job);
@@ -11292,6 +11300,7 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     if (!quiet) toast(`「${tr.name}」をフリーズしました。音はそのままで、再生の重さがほぼゼロになります。編集したら右クリック →「フリーズし直す」`, 5000);
   }
 }
+const frzFlaws = (b, notes) => [...vstVoiceCuts(b, notes), ...vstMissed(b, notes)];
 // a VST instrument track's notes as [t, d] from the freeze's start (null for other tracks)
 function frzVstNotes(tr, from) {
   if (!(tr.type === 'midi' && tr.inst && tr.inst.type === 'vst' && typeof vstNotes === 'function' && typeof vstVoiceCuts === 'function')) return null;
@@ -11310,12 +11319,13 @@ function frzMark(b, id, kept, a = 0) {
 const frzUsable = (ctx, f) => !frzBufs(f).some(b => b._gdGone) || !ctx || (typeof LiveCtx === 'function' && ctx instanceof LiveCtx);
 async function frzKeep(id, f) {
   try { const b = f.buf, ch = []; for (let c = 0; c < b.numberOfChannels; c++) ch.push(b.getChannelData(c).slice());
-    await idbPut('frz:' + id, { sig: f.sig, from: f.from, len: f.len, sr: b.sampleRate, ch }); return true; } catch (e) { console.warn('freeze keep', e); return false; }
+    await idbPut('frz:' + id, { sig: f.sig, from: f.from, len: f.len, sr: b.sampleRate, ch, cuts: f.cuts || 0 }); return true; } catch (e) { console.warn('freeze keep', e); return false; }
 }
 async function frzLoad(t) {
   try { const v = await idbGet('frz:' + t.id); if (!v || v.sig !== frzSig(t) || !v.ch || !v.ch.length || (typeof ac !== 'undefined' && ac && v.sr !== ac.sampleRate)) return false;
     const b = new AudioBuffer({ numberOfChannels: v.ch.length, length: v.ch[0].length, sampleRate: v.sr }); v.ch.forEach((d, c) => b.copyToChannel(d, c));
-    frzInstall(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig }, null); return true; } catch (e) { console.warn('freeze load', e); return false; }
+    let cuts = v.cuts; if (cuts == null) { const n = frzVstNotes(t, v.from); cuts = n ? frzFlaws(b, n).length : 0; } // (freezes kept before 2026-12-28 do not say)
+    frzInstall(t.id, { buf: b, from: v.from, len: v.len, sig: v.sig, cuts }, null); return true; } catch (e) { console.warn('freeze load', e); return false; }
 }
 function unfreezeTrack(tr) {
   idbDo('readwrite', st => st.delete('frz:' + tr.id));
@@ -11621,8 +11631,15 @@ function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the se
 function afCandidates() {
   return P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && t.clips.some(c => !c.mute) && !afBusyUser(t)
     && !(t.type === 'audio' && !t.fx.some(f => f.on !== false)) // plain audio is already light
-    && ((!t.frz) || (t.frzA && frzState(t) === 'stale')));
+    && ((!t.frz) || (t.frzA && frzState(t) === 'stale') || afRedo(t)));
 }
+// a freeze with notes cut short (a sample plug-in could not keep up, e.g. while the whole song was loading) is made again, at most 3 times
+const AF_REDO = new Map(); // track id + signature -> { n, at }
+function afRedo(t) {
+  const f = t.frz && FRZ.get(t.id); if (!f || !f.cuts || frzState(t) !== 'ok') return false;
+  const r = AF_REDO.get(t.id + f.sig); return !r || (r.n < 3 && performance.now() - r.at > 60000 * r.n);
+}
+function afRedone(t, sig) { const k = t.id + sig, r = AF_REDO.get(k) || { n: 0 }; AF_REDO.set(k, { n: r.n + 1, at: performance.now() }); }
 async function afStep() {
   if (!AF.on || AF.busy || T.playing || REC.on || FRZ_JOB.size || performance.now() - AF.lastEdit < AF_IDLE || !ac) return;
   const list = afCandidates(); if (!list.length) return;
@@ -11637,11 +11654,12 @@ async function afStep() {
       if (cost == null && !vst) { const c = t.clips.find(c => !c.mute); cost = await measureTrackLoad(t, c.start + Math.min(c.len / 2, 2), 0.4); AF.cost.set(t.id + sig, cost); }
       if (!vst && cost < AF_MIN) { AF.skip.add(t.id + sig); continue; }
       const secs = Math.max(...t.clips.map(c => c.start + c.len)) - Math.min(...t.clips.map(c => c.start)) + 3;
-      if (afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return; // keep memory in check on an 8 GB PC
+      const redo = afRedo(t); if (!redo && afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return; // keep memory in check on an 8 GB PC
       if (T.playing || performance.now() - AF.lastEdit < AF_IDLE) return;
+      if (redo) afRedone(t, sig);
       await freezeTrack(t, { quiet: true });
       if (!FRZ.has(t.id)) { AF.skip.add(t.id + sig); continue; } // it could not be frozen: don't try again every 1.5 s until it is edited
-      if (t.frz && !t.frzA) t.frzA = true;
+      if (t.frz && !t.frzA && !redo) t.frzA = true;
       afBar(); return; // one per step: the screen stays responsive
     }
   } finally { AF.busy = false; }
@@ -11654,8 +11672,8 @@ async function afForExport(say) {
   for (const t of [...P.tracks]) {
     if (t.type !== 'midi' || t.mute || !rtOn(t) || afActive(t) || !t.clips.some(c => c.notes && c.notes.length && !c.mute)) continue;
     if (FRZ_JOB.has(t.id)) await FRZ_JOB.get(t.id).catch(() => {});
-    if (frzState(t) === 'ok') continue;
-    const secs = Math.max(...t.clips.map(c => c.start + c.len)) - Math.min(...t.clips.map(c => c.start)) + 3; if (afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return;
+    const redo = afRedo(t); if (frzState(t) === 'ok' && !redo) continue; if (redo) afRedone(t, FRZ.get(t.id).sig);
+    const secs = Math.max(...t.clips.map(c => c.start + c.len)) - Math.min(...t.clips.map(c => c.start)) + 3; if (!redo && afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return;
     const own = !!t.frz; if (say) say(t.name);
     try { await freezeTrack(t, { quiet: true }); } catch (e) { console.warn('freeze before the export', e); }
     if (!own && t.frz && FRZ.has(t.id)) t.frzA = true;
@@ -12715,8 +12733,11 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
       const seen = NL2.vf || (NL2.vf = new Map()), now = performance.now();
       for (const x of S.vst_fail) {
         const i = String(x).lastIndexOf(':'), vid = String(x).slice(0, i), n = Number(String(x).slice(i + 1)) || 0, w = seen.get(vid);
-        if (!w) { seen.set(vid, { n, at: -1e9 }); continue; }
-        if (n > w.n && now - w.at > 5000) {
+        if (!w) { seen.set(vid, { n, at: -1e9, k: 0 }); continue; }
+        // calls fail while a plug-in is still opening: that is no fault. Only one that is said to be running and keeps failing (3 reports in a row) is restarted
+        const up = [...RT.streams.values()].some(st => !st.offline && RT.ready.has(st.id) && String(st.id).replace(/[^\w-]/g, '').slice(0, 40) === vid);
+        w.k = up && n > w.n ? w.k + 1 : 0;
+        if (w.k >= 3 && now - w.at > 5000) {
           for (const st of RT.streams.values()) if (!st.offline && String(st.id).replace(/[^\w-]/g, '').slice(0, 40) === vid) { RT.ready.delete(st.id); console.warn('engine: plug-in calls failing, restarting its stream', st.id, n - w.n); }
           w.at = now;
         }
@@ -12759,7 +12780,7 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
   // big buffers (freezes, rendered VST tracks, audio files) go over as soon as they exist, on their own lane, so the
   // notes and fades queued behind them are not held up when playback starts (ops still wait for the ones they use)
   preload(b) {
-    if (!b || this._bw.has(b)) return; const id = ++this._nb; this._bw.set(b, id); this._finB.register(b, id);
+    if (!b || typeof b !== 'object' || this._bw.has(b)) return; const id = ++this._nb; this._bw.set(b, id); this._finB.register(b, id);
     const p = this._lane = this._lane.then(async () => { await this._ready; const r = await this._sendBuf(id, b); if (r && r.ok) nl2Release(b); }).catch(e => console.warn('native live preload', e)).finally(() => this._pre.delete(id));
     this._pre.set(id, p);
   }
