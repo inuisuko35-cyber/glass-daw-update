@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612271431">
+<meta name="gd-build" content="202612280939">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8633,6 +8633,9 @@ async function vstFrzCopy(tr, sr = 0) {
   if (sr && vstHasPlug(tr) && !rtOn(tr)) { // whole notes missing in the freeze: its clips are rendered and compared (vstVerify). A real-time track cannot be compared: it plays what playback plays
     const no = vstMissed(buf, frzVstNotes(tr, v.from) || []); if (no.length) { console.warn('export: the freeze of', tr.name, 'lacks notes at', no.slice(0, 8).map(t => (v.from + t).toFixed(2)).join(', '), '-> its plug-in is rendered'); return null; }
   }
+  // an export through the engine plays the very buffers the live graph holds (natwa.js natWaLive): no copy of the whole freeze for each track
+  if (sr === v.sr && typeof NATWA !== 'undefined' && NATWA.busy && typeof NL2 !== 'undefined' && NL2.ctx && NL2.ctx._bw && frzBufs(f).length && frzBufs(f).every(b => NL2.ctx._bw.has(b)))
+    return { buf: f.buf || null, segs: f.segs, from: f.from, len: f.len, sig: f.sig };
   if (sr && sr !== v.sr) { const ch = []; for (const d of v.ch) ch.push(await vstResample(d, v.sr, sr)); buf = mk(ch, sr); }
   const o = { buf, from: v.from, len: v.len, sig: v.sig }, segs = frzSplit(buf, v.len);
   if (segs) { o.segs = segs.map(([a, b]) => ({ a, buf: mk(vstChs(buf).map(d => d.subarray(a, b)), buf.sampleRate) })); o.buf = null; }
@@ -12882,17 +12885,32 @@ const NL2 = { ctx: null, err: '', sr: 0, eng: null,
    Switch: localStorage gdaw:natwa = 1. Anything it cannot do (a worklet without a native port, a plug-in that does not
    open, a helper error) and the export is made the old way instead. NATWA.cmp() renders the song both ways and compares. */
 const natWaOn = () => { try { return localStorage.getItem('gdaw:natwa') === '1'; } catch (e) { return false; } };
-const NATWA = { last: null };
-function natWaFiles(rc) { // planar float32 of every buffer and curve the graph uses
-  const files = [], bufs = [], curves = [];
+const NATWA = { last: null, busy: false };
+// The sounds of the export, by number, from the live graph in the same helper: it already has every freeze, and one that it does not
+// have is sent on its own and freed afterwards. Before, all of them (~1 GB for ui's song) were put in memory once more and written to the
+// disk for every export, and stayed there until UIDAW was closed: with 2 GB free the WAV came out with 0 bytes (2026-12-28)
+async function natWaLive(rc) {
+  const c = typeof NL2 !== 'undefined' && NL2.ctx; if (!c || !c._bw || !c._nb) return null;
+  const mine = [], bufs = []; await c.flush();
   for (const [b, id] of rc.bufs) {
+    let k = c._bw.get(b);
+    if (k) { if (c._pre.has(k)) await c._pre.get(k); }
+    else { k = ++c._nb; mine.push(k); const r = await c._sendBuf(k, b); if (!r || !r.ok) throw new Error((r && r.error) || 'no buffer'); }
+    bufs.push({ id, live: k, sr: b.sampleRate, ch: b.numberOfChannels });
+  }
+  return { bufs, free() { if (NL2.ctx === c) for (const k of mine) c._op(['bx', k]); } };
+}
+function natWaFiles(rc, live) { // planar float32 of every buffer and curve the graph uses
+  const files = [], bufs = [], curves = [];
+  if (live) bufs.push(...live.bufs); else for (const [b, id] of rc.bufs) {
     const n = b.length, ch = b.numberOfChannels, d = new Float32Array(n * ch); for (let c = 0; c < ch; c++) d.set(b.getChannelData(c), c * n);
     files.push(['b' + id + '.f32', new Uint8Array(d.buffer)]); bufs.push({ id, sr: b.sampleRate, ch, path: 'b' + id + '.f32' });
   }
   for (const [c, id] of rc.curves) { const d = Float32Array.from(c); files.push(['c' + id + '.f32', new Uint8Array(d.buffer)]); curves.push({ id, path: 'c' + id + '.f32' }); }
   return { files, bufs, curves };
 }
-async function natWaRender(o) {
+async function natWaRender(o) { NATWA.busy = true; try { return await natWaRender1(o); } finally { NATWA.busy = false; } }
+async function natWaRender1(o) {
   const { from, to, tail = 0, mix = true, toMaster = null, masterFx = true, sr } = o;
   const t0 = performance.now();
   if (typeof vstReady === 'function') await vstReady(toMaster, to, sr);
@@ -12919,14 +12937,13 @@ async function natWaRender(o) {
   let nT = 0; for (let t = 0.5; from + t < to - 1e-6; t += 0.5) nT++;
   for (let k = 0; (done < to - 1e-6 || ticks < nT) && k < 100000; k++) await new Promise(r => setTimeout(r, 0));
   rc.startRendering(); const ops = rc.ops.slice(); // late ops (a voice's tidy-up timer) are not part of the render
-  const cleanup = () => { vstxEnd(); for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); } };
+  let live = null; const cleanup = () => { if (live) live.free(); vstxEnd(); for (const s of streams) { rtDrop(s); RT.ready.delete(s.id); VST.open.delete(s.id); vstCall({ op: 'close', id: s.id }); } };
   try {
     if (rc.unsupported && rc.unsupported.size) throw new Error('未対応の部品: ' + [...rc.unsupported].join(', '));
     libStatus('新しいエンジン：VSTの準備中…');
     for (const s of streams) if (!(await rtStart(s))) throw new Error('VSTを開けませんでした（' + (VST.errs.get(s.id) || s.params().name || '') + '）');
-    const { files, bufs, curves } = natWaFiles(rc);
+    libStatus('新しいエンジン：書き出しの準備中…'); live = await natWaLive(rc); const { files, bufs, curves } = natWaFiles(rc, live);
     const job = { sr, len: total, ops, bufs, curves };
-    libStatus('新しいエンジン：書き出しの準備中…');
     let r = await vstCall({ op: 'eng', cmd: 'wa', plan: JSON.stringify(job), files, args: [total] }); if (!r.ok) throw new Error(r.error);
     let st;
     for (;;) {
@@ -13355,6 +13372,15 @@ async function renderExport(o) {
 // while a file is being made the window stays: with it closed the song could be edited, and the edits went into the second half of the file.
 // Esc on the question before saving used to leave it unanswered: the export button stayed dead until the next start
 let EX_ASK = null;
+// what went wrong, in words that say what to do
+const exWhy = err => /ENOSPC|no space/i.test(String(err && err.message)) ? 'ディスクの空きが足りません。いらないファイルを消してから、もう一度書き出してください'
+  : /EBUSY|EPERM|EACCES/i.test(String(err && err.message)) ? '同じ名前のファイルが、ほかのアプリで開かれています。閉じるか、別の名前で書き出してください' : (err && err.message) || String(err);
+// is there room for the files? (asked before the work starts; an older app shell does not know, then nothing is said)
+async function exRoom(secs, sr, files, bytes) {
+  let r = null; try { r = await window.desktop.vst({ op: 'eng', cmd: 'disk' }); } catch (e) {} if (!r || !r.ok || !(r.free >= 0)) return '';
+  const need = secs * (sr * 2 * bytes * files + 48000 * 8) + 300 * 1048576; // the finished files, the engine's own copy and some air
+  return r.free < need ? `ディスクの空きが足りません（あと ${(r.free / 1073741824).toFixed(1)} GB、書き出しには ${(need / 1073741824).toFixed(1)} GB くらい要ります）。いらないファイルを消してから、もう一度書き出してください。` : '';
+}
 function closeExport() { if (EX_ASK) { EX_ASK(); return; } if ($('#exportGo').disabled) { toast('書き出し中です。終わるまでこのまま待ってね', 3000); return; } $('#exportModal').hidden = true; }
 function openExport() { end(); pause(); exportNote(); $('#exportModal').hidden = false; }
 $('#exportBtn').onclick = openExport;
@@ -13364,6 +13390,7 @@ $('#exportGo').onclick = async () => {
   const sr = Number(EX.sr), bits = Number(EX.bits), base = safeName($('#pname').value), go = $('#exportGo');
   go.disabled = true;
   try {
+    if (EX.what !== 'midi') { const full = await exRoom(b - a + Number(EX.tail), sr, EX.what === 'mix' ? 1 : P.tracks.length, EX.fmt === 'mp3' ? 0.5 : bits / 8); if (full) { $('#exportNote').textContent = full; go.disabled = false; return; } }
     if (EX.what !== 'midi') await afForExport(n => { $('#exportNote').textContent = `「${n}」の音を準備中…`; });
     if (EX.what === 'mix') {
       $('#exportNote').textContent = 'ミックスを書き出し中…';
@@ -13395,7 +13422,7 @@ $('#exportGo').onclick = async () => {
       }
       $('#exportNote').innerHTML = escH(`${trs.length}本のステムを書き出しました。`) + (dir ? revealLink(dir + (dir.includes('\\') ? '\\' : '/') + `${base}_01_${safeName(trs[0].name)}.wav`) : '');
     }
-  } catch (err) { console.error(err); $('#exportNote').textContent = '書き出しに失敗しました: ' + err.message; }
+  } catch (err) { console.error(err); $('#exportNote').textContent = '書き出しに失敗しました: ' + exWhy(err); }
   go.disabled = false;
 };
 

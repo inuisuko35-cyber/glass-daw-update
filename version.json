@@ -1,8 +1,8 @@
 {
- "build": 202612271431,
- "sha256": "4edefffcb7f0ec848575c1b5c41f39b10daf61fc183f864675db4cadfca35eb9",
+ "build": 202612280939,
+ "sha256": "24b00ad822c84e62c31076e43c96414801bad381a741108f054e46f6bd8d60fc",
  "shell": 2,
- "note": "プラグインを動かす部分が落ちる原因を直した。落ちても自動でつなぎ直す",
+ "note": "ディスクの空きが少なくても書き出せるように（一時ファイルをほとんど作らない）。足りないときは始める前に知らせる",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
