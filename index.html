@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612291930">
+<meta name="gd-build" content="202612300100">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8444,6 +8444,17 @@ async function vstPullState(tr) {
   const ns = vstKeepState(tr.id, r.state);
   if (ns !== (tr.inst.p.state || '')) { act(() => { tr.inst.p.state = ns; }, { live: true }); VST.open.set(tr.id, { cid: tr.inst.p.cid, state: ns }); vstKick(); }
 }
+// the plug-in windows that are open now (from the helper, ten times a second). A track whose window had been opened once counted as being
+// edited until UIDAW was closed: it was never frozen again, and played live from then on
+const VST_WIN = new Map(); // id -> the window was seen open
+function vstWins(open) {
+  for (const id of [...VST.editing]) {
+    const v = String(id).replace(/[^\w-]/g, '').slice(0, 40); if (open.includes(v)) { VST_WIN.set(id, true); continue; }
+    if (!VST_WIN.get(id)) continue; // still opening
+    VST_WIN.delete(id); // closed: take over its settings, then let the track rest again
+    vstSettle(id).catch(() => {}).finally(() => { if (!VST_WIN.get(id)) VST.editing.delete(id); });
+  }
+}
 window.addEventListener('focus', () => { for (const id of VST.editing) { const tr = P.tracks.find(t => t.id === id); if (tr) vstPullState(tr); } });
 // opening a big sample plug-in can take a while (and commands wait for a render in progress): say so, and say when it seems stuck
 function vstWaitNote(name) {
@@ -11729,12 +11740,15 @@ FRZ_LIVE_KEYS.add('frzA');
 { const _end = end; end = function (o) { AF.lastEdit = performance.now(); return _end.apply(this, arguments); }; }
 function afBytes() { let n = 0; for (const f of FRZ.values()) for (const b of frzBufs(f)) n += b.length * b.numberOfChannels * 4; return n; }
 // in use right now: a plug-in window is open (its knobs change the sound without changing the song), recording, focus
-function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
+// (a synth that sings is the exception: its window stays open while you work on the song, and played live it loses its place with every hitch.
+// It is frozen like the others and goes live as soon as something in it was changed)
+function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) && !vstSings(t) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
 function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
 function afCandidates() {
   return P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && frzSpan(t) && !afBusyUser(t)
     && !(t.type === 'audio' && !t.fx.some(f => f.on !== false)) // plain audio is already light
-    && ((!t.frz) || (t.frzA && frzState(t) === 'stale') || afRedo(t)));
+    && ((!t.frz) || (t.frzA && frzState(t) === 'stale') || afRedo(t)))
+    .sort((a, b) => vstSings(a) - vstSings(b)); // a voice takes minutes (it is sung at the pace of playback): the others first
 }
 // a freeze with notes cut short (a sample plug-in could not keep up, e.g. while the whole song was loading) is made again, at most 3 times
 const AF_REDO = new Map(); // track id + signature -> { n, at }
@@ -12829,6 +12843,7 @@ class LiveCtx extends (typeof RecCtx === 'function' ? RecCtx : class {}) {
     for (const id of o.ended || []) { const n = this._nodes.get(id) && this._nodes.get(id).deref(); if (n && typeof n.onended === 'function') { try { n.onended({ target: n }); } catch (e) { console.warn(e); } } }
     for (const [id, pk, rms] of o.taps || []) this._meters.set(id, [pk, rms]);
     NL2.eng = o;
+    if (o.wins && typeof vstWins === 'function') vstWins(o.wins);
     // the sound card went away mid-play and the helper opened it (or another one) again (vsthost 19+): a different rate
     // means a new graph at that rate; say it once so a stopped playhead is not a mystery
     if (this._devLost == null) this._devLost = o.dev_lost || 0; else if (o.dev_lost > this._devLost) { this._devLost = o.dev_lost; try { toast('出力デバイスが切り替わったので、つなぎ直しました'); } catch (e) {} }
@@ -13205,7 +13220,10 @@ function sgEligible(tr, pos) {
 }
 function sgTick() {
   if (!SG.on || !T.playing || !LG || typeof MT === 'undefined' || !MT.an) { SG.st.clear(); return; }
-  const pos = curPos(), now = performance.now();
+  // where the song is heard, not where it is being prepared: every track waits for the live plug-ins (three in a row, as an instrument with two
+  // effects, are half a second), and the meters come later still. Without this, tracks that had just come in counted as silent: at the
+  // start of the chorus they were "repaired" one after the other, and each repair starts playback again (2026-12-30)
+  const now = performance.now(), pos = Math.max(T.loop && ac.currentTime >= T.firstEnd ? T.la : T.from, curPos() - (LG.vstLat || 0) / ac.sampleRate - (typeof LiveCtx === 'function' && ac instanceof LiveCtx ? LIVE_AHEAD : 0) - 0.2);
   // the meters are read in the frame loop: a hidden or minimized window stops it, and stale levels must not count as silence
   if (!SG.mAt || now - SG.mAt > 300) { for (const s of SG.st.values()) s.from = null; return; }
   // the play position jumped (a click on the timeline, a loop, stop and play within one tick): the silence starts over. A track that
@@ -13222,8 +13240,26 @@ function sgTick() {
     // notes that started inside the silent stretch and have been "heard" for 0.4 s
     const n = sgNotesAt(tr, s.from + 0.05, pos - 0.5).length;
     if (n < 2) continue;
-    s.from = null; sgFix(tr, s, now, pos);
+    s.from = null; if (sgFrzSilent(tr, pos)) continue; sgFix(tr, s, now, pos);
   }
+}
+// a frozen track whose recording is silent here as well: that is the sound (a soft attack, a filter that is still closed), not a fault
+function sgFrzSilent(tr, pos) {
+  const f = tr.frz && typeof frzState === 'function' && frzState(tr) === 'ok' && FRZ.get(tr.id); if (!f) return false;
+  let m = 0; for (const { a: off, buf: b } of f.segs || [{ a: 0, buf: f.buf }]) {
+    const t = (pos - f.from) * b.sampleRate - off, a = Math.max(0, Math.floor(t - b.sampleRate)), z = Math.min(b.length, Math.ceil(t));
+    for (let c = 0; c < b.numberOfChannels; c++) { const d = b.getChannelData(c); for (let i = a; i < z; i += 3) { const v = Math.abs(d[i]); if (v > m) m = v; } }
+  }
+  return m < 1e-3;
+}
+// a repair starts playback again from the graph up. That may not happen while a voice sings live (it needs seconds to find its place again), and
+// a freeze is not thrown away while the song plays: the track would play its plug-in live, on top of everything else. Both wait for the stop
+const SG_LATER = new Map(); // track id -> 'graph' | 'freeze'
+function sgSinging() { return P.tracks.some(t => vstSings(t) && !t.mute && rtOn(t) && !(t.frz && frzState(t) === 'ok')); }
+{ const _pa = pause; pause = function () { const was = T.playing, r = _pa.apply(this, arguments); if (was && SG_LATER.size) setTimeout(sgNow, 300); return r; }; }
+function sgNow() {
+  if (T.playing || !SG_LATER.size) return; const l = [...SG_LATER]; SG_LATER.clear(); rebuildLive();
+  for (const [id, k] of l) { const tr = P.tracks.find(t => t.id === id); if (k !== 'freeze' || !tr || !tr.frz || frzState(tr) !== 'ok') continue; FRZ.delete(id); frzDropSrc(id); syncGraph(); freezeTrack(tr, { quiet: true }).then(() => { syncGraph(); renderHeads(); }); }
 }
 function sgFix(tr, s, now, pos) {
   s.fixes = s.fixes.filter(t => now - t < 60000);
@@ -13233,12 +13269,14 @@ function sgFix(tr, s, now, pos) {
   GD_SILENT.push(info); if (GD_SILENT.length > 50) GD_SILENT.shift();
   console.warn('silent track', info);
   s.fixes.push(now);
+  // a plug-in that plays live: a new graph does not bring it back, only its own stream started again
+  if (typeof rtOn === 'function' && rtOn(tr) && !(tr.frz && frzState(tr) === 'ok')) { if (s.fixes.length === 1) RT.ready.delete(tr.id); return; }
+  if (s.fixes.length === 1 && sgSinging()) { SG_LATER.set(tr.id, 'graph'); return; }
   if (s.fixes.length === 1) {
     toast(`「${tr.name}」の音が出ていなかったので、つなぎ直しました`, 4000);
     (async () => { try { if (typeof ensureLibs === 'function') await ensureLibs(); } catch (e) {} rebuildLive(); })();
   } else if (typeof frzState === 'function' && tr.frz && frzState(tr) !== 'busy') {
-    toast(`「${tr.name}」がまだ鳴らないので、フリーズを作り直します`, 4000);
-    FRZ.delete(tr.id); frzDropSrc(tr.id); syncGraph(); freezeTrack(tr, { quiet: true }).then(() => { syncGraph(); renderHeads(); });
+    toast(`「${tr.name}」がまだ鳴らないので、止まったらフリーズを作り直します`, 4000); SG_LATER.set(tr.id, 'freeze');
   } else toast(`「${tr.name}」の音が出ていないみたいです。いったん停止して、トラックの右クリック → 楽器を選び直すと戻ることがあります`, 6000);
 }
 { const _mt = meters; meters = function (now) { SG.mAt = performance.now(); return _mt.apply(this, arguments); }; }
