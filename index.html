@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612300100">
+<meta name="gd-build" content="202612300130">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -3102,7 +3102,7 @@ async function openProject(file, path) {
     let o = 12 + jl; for (const s of meta.sources || []) { const l = v.getUint32(o, true); o += 4; if (o + l > ab.byteLength) throw new Error('cut off'); parts.push([s, o, l]); o += l; }
   } catch (e) { console.warn('open', e); toast('このファイルは壊れているか、途中で切れているので開けませんでした。今の曲はそのままです', 6000); return; }
   toast('開いています…', 60000);
-  await histAdd('別の曲を開く前'); pause(); SRC.clear(); await idbClear();
+  await histAdd('別の曲を開く前'); pause(); SRC.clear(); await idbClear(meta.project);
   let lost = 0; for (const [s, o, l] of parts) { try { await addSource(s.name, ab.slice(o, o + l), s.id); } catch (e) { lost++; console.warn('open: sound', s.name, e); } } // (one unreadable sound does not stop the song)
   P = meta.project; H.u = []; H.r = []; UI.pos = 0; UI.selTrack = null;
   UI.filePath = path || null; afterLoad(); markSaved('開いたとき'); toast(lost ? `開きました: ${file.name}（読めない音声が${lost}個ありました）` : '開きました: ' + file.name, lost ? 6000 : undefined);
@@ -3119,10 +3119,14 @@ const idbPut = (k, v) => idbDo('readwrite', st => st.put(v, k));
 const idbGet = k => idbDo('readonly', st => st.get(k));
 // clears the song (project + its audio) but keeps downloaded sounds and your SoundFonts (keys starting with lib:)
 // backups (hist:*) and the audio they need are kept too, so an earlier song can still be brought back
-async function idbClear() {
+// and the tracks' freezes stay as well: they are checked against the track before they are used. Opening a song file used to delete them all, so
+// every track was rendered again each time (20 minutes of two busy cores on ui's PC, 2026-12-30). next: the song that is opened now,
+// the freezes of tracks it does not have are let go
+async function idbClear(next) {
+  const own = next && new Set((next.tracks || []).map(t => 'frz:' + t.id));
   const keep = new Set(); for (const h of await histList()) { try { for (const id of srcIdsOf(JSON.parse(h.snap))) keep.add('src:' + id); } catch (e) {} }
   savedSrc.clear();
-  return idbDo('readwrite', st => { const r = st.openCursor(); r.onsuccess = () => { const c = r.result; if (!c) return; const k = String(c.key); if (!k.startsWith('lib:') && !k.startsWith('hist:') && !keep.has(k)) c.delete(); c.continue(); }; return null; });
+  return idbDo('readwrite', st => { const r = st.openKeyCursor(); r.onsuccess = () => { const c = r.result; if (!c) return; const k = String(c.key); if (!k.startsWith('lib:') && !k.startsWith('hist:') && !keep.has(k) && !(k.startsWith('frz:') && (!own || own.has(k)))) st.delete(c.key); c.continue(); }; return null; });
 }
 /* backup history: a copy of the song every few minutes while you work, plus one before each restore */
 const HIST_MAX = 40, HIST_EVERY = 3 * 60 * 1000; let histLast = 0;
@@ -11471,7 +11475,7 @@ function frzRefillSoon(ms = 1500) {
       }
       for (const id of id0) FRZ_LOAD.delete(id);
       if (got || id0.length) { syncGraph(); renderHeads(); UI.dirty = true; }
-      for (const t of P.tracks) if (t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id)) await freezeTrack(t, { quiet: true });
+      for (const t of [...P.tracks].sort((a, b) => vstSings(a) - vstSings(b))) if (P.tracks.includes(t) && t.frz && !FRZ.has(t.id) && !FRZ_JOB.has(t.id)) await freezeTrack(t, { quiet: true }); // (a voice takes minutes: last)
     } finally { frzRefill = null; if (FRZ_LOAD.size) frzRefillSoon(60); }
   }, ms);
 }
@@ -11775,6 +11779,8 @@ async function afStep() {
       const sp = frzSpan(t), secs = sp[1] - sp[0] + 3;
       const redo = afRedo(t); if (!redo && afBytes() + secs * ac.sampleRate * 8 > AF_BUDGET) return; // keep memory in check on an 8 GB PC
       if (T.playing || performance.now() - AF.lastEdit < AF_IDLE) return;
+      // made before and still right (the song was saved before it was frozen, then opened again): no need to render it
+      if (!redo && !FRZ.has(t.id) && await frzLoad(t)) { if (!t.frz) t.frz = t.frzA = true; syncGraph(); renderHeads(); UI.dirty = true; return; }
       if (redo) afRedone(t, sig);
       await freezeTrack(t, { quiet: true });
       if (!FRZ.has(t.id) || FRZ.get(t.id).sig !== sig) { if (!T.playing && frzSig(t) === sig) AF.skip.add(t.id + sig); continue; } // it could not be frozen: don't try again every 1.5 s until it is edited
