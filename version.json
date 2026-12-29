@@ -1,8 +1,8 @@
 {
- "build": 202612291400,
- "sha256": "ad0e940e567c5e0a402e894674c8e5b8446c478c2703724ecd4b60b749784ef1",
+ "build": 202612291500,
+ "sha256": "2d956090c87268e40403dd15428aaa14c18f0bbff7f6090fa781044cdd16821a",
  "shell": 2,
- "note": "VoiSonaが途切れたりずれたりするのを直した（曲の位置を1サンプルもずらさず渡す）。VoiSonaのトラックも自動でフリーズされるので軽くなる",
+ "note": "VoiSonaの途切れ・ズレを直した。VoiSonaのトラックも自動でフリーズ。フリーズ作りは再生中は休み、いじったら途中でやめて、画面や再生の邪魔をしない",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",
