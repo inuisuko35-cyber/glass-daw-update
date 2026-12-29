@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612291900">
+<meta name="gd-build" content="202612291930">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -9235,7 +9235,20 @@ function rtHealth() {
 // back to the shortest latency (from the audio settings)
 function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gdaw:vlat', String(RT_LAT)); } catch (e) {} if (typeof syncGraph === 'function') syncGraph(); }
 
-const SING = { speed: 1, warm: 8000 }; // renders with a singing synth: times real time, ms before the first block
+const SING = { speed: 1, pre: 6 }; // renders with a singing synth: times real time, seconds played ahead
+// Such a synth starts to think when the song runs, not when it is loaded: the first 1-2 s after a cold start came out silent or weak (VoiSona,
+// measured; waiting or stopped blocks do not help). So the start is played once into nothing, and the render begins with the voice ready
+async function singPreroll(s, from, stop) {
+  const key = 'PRE:' + s.id, sr = s.ctx.sampleRate, B = RT_OB, n = Math.ceil(SING.pre * sr / B); let got = 0, t = performance.now();
+  RT.streams.set(key, { key, id: s.id, ctx: s.ctx, offline: true, gen: 1, sent: 0, got: 0, node: { port: { postMessage() { got++; } }, disconnect() {} } });
+  try {
+    for (let i = 0; i < n && !stop(); i++) {
+      const song = from + i * B / sr; window.desktop.vstAudio({ k: key + '#1', id: s.id, f: i * B, n: B, ev: [], prm: [], L: null, R: null, song, bpm: 60 / bsAt(Math.max(0, song)), playing: true });
+      for (let g = 0; g < 5000 && got <= i; g++) await new Promise(r => setTimeout(r, 1));
+      t = Math.max(t + B / sr * 1000 / SING.speed, performance.now() - 100); const w = t - performance.now(); if (w > 1) await new Promise(r => setTimeout(r, w));
+    }
+  } finally { RT.streams.delete(key); }
+}
 // ---- export: the offline context stops after each block until the helper has answered it
 { const _ro = renderOffline; renderOffline = async function (o) {
   if (!rtNeeded()) return _ro(o);
@@ -9257,7 +9270,7 @@ const SING = { speed: 1, warm: 8000 }; // renders with a singing synth: times re
   const live = streams.filter(s => !s.dead);
   // a synth that sings (VoiSona) gets its blocks at the pace of playback, or it stays silent; and a moment to think before the first word
   const paced = live.some(s => vstSings(s.tr)); let due = 0;
-  if (paced) for (let k = 0; k < SING.warm / 250 && !(toMaster && toMaster.stale && toMaster.stale()); k++) await new Promise(r => setTimeout(r, 250));
+  if (paced) for (const s of live) if (vstSings(s.tr)) await singPreroll(s, from, () => !!(toMaster && toMaster.stale && toMaster.stale()));
   const B = RT_OB, wait = () => new Promise(res => {
     const done = () => live.every(s => s.got >= s.sent && s.acks >= s.got);
     if (done()) return res();
