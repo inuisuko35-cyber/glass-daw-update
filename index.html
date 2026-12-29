@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612291500">
+<meta name="gd-build" content="202612291900">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -9235,6 +9235,7 @@ function rtHealth() {
 // back to the shortest latency (from the audio settings)
 function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gdaw:vlat', String(RT_LAT)); } catch (e) {} if (typeof syncGraph === 'function') syncGraph(); }
 
+const SING = { speed: 1, warm: 8000 }; // renders with a singing synth: times real time, ms before the first block
 // ---- export: the offline context stops after each block until the helper has answered it
 { const _ro = renderOffline; renderOffline = async function (o) {
   if (!rtNeeded()) return _ro(o);
@@ -9254,6 +9255,9 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
   // a plug-in that could not be opened stays silent in this render (and counts as failed) instead of making every block wait 30 s for it
   for (const s of streams) { s.from = from; if (!(await rtStart(s))) { s.dead = true; s.offFail = (s.offFail || 0) + 1; toast('VSTを使えませんでした: ' + (VST.errs.get(s.id) || s.params().name || ''), 5000); } }
   const live = streams.filter(s => !s.dead);
+  // a synth that sings (VoiSona) gets its blocks at the pace of playback, or it stays silent; and a moment to think before the first word
+  const paced = live.some(s => vstSings(s.tr)); let due = 0;
+  if (paced) for (let k = 0; k < SING.warm / 250 && !(toMaster && toMaster.stale && toMaster.stale()); k++) await new Promise(r => setTimeout(r, 250));
   const B = RT_OB, wait = () => new Promise(res => {
     const done = () => live.every(s => s.got >= s.sent && s.acks >= s.got);
     if (done()) return res();
@@ -9278,7 +9282,9 @@ function rtResetLatency() { RT_LAT = RT_LATS[0]; try { localStorage.setItem('gda
       let held = false; while ((T.playing || REC.on) && !OFF_WAIT && !toMaster.stale()) { if (!held) libStatus(''); held = true; await new Promise(r => setTimeout(r, 250)); }
       if (toMaster.stale()) { toMaster.gone = true; for (const s of live) s.cancel = true; }
     }
-    await wait(); if (F % (B * 64) === 0) libStatus(`VSTを通して書き出し中… ${Math.round(100 * at * sr / total)}%`);
+    await wait();
+    if (paced && !live.some(s => s.cancel)) { const now = performance.now(); due = Math.max(due + B / sr * 1000 / SING.speed, now - 100); if (due > now + 1) await new Promise(r => setTimeout(r, due - now)); }
+    if (F % (B * 64) === 0) libStatus(`VSTを通して書き出し中… ${Math.round(100 * at * sr / total)}%`);
     next();
   }); };
   next();
@@ -11133,6 +11139,9 @@ const FRZ_LIVE_KEYS = new Set(['name', 'color', 'vol', 'pan', 'mute', 'solo', 's
 const FRZ_BEAT = new Set(['ducker', 'tgate', 'tremolo', 'autopan', 'filter', 'vowel']);
 // A singing synth (VoiSona and the like) keeps its notes in its own window and sings by the song's position: its track has no clips, so
 // it was never frozen and ran in real time all the time (every other track had to be delayed for it). It is frozen over the whole song
+// synths that sing: they work the voice out in the background, only as fast as it is played. Measured with VoiSona 1.20: a render faster than
+// real time comes out silent from start to end, at the pace of playback it is the same every time. So their blocks are handed over at that pace
+const vstSings = tr => !!tr && tr.type === 'midi' && !!tr.inst && tr.inst.type === 'vst' && !!tr.inst.p.cid && /voisona|synthesizer ?v|vocaloid|piapro|ace ?studio|cevio/i.test((tr.inst.p.name || '') + ' ' + (tr.inst.p.path || ''));
 const frzSings = tr => tr.type === 'midi' && !!tr.inst && tr.inst.type === 'vst' && !!tr.inst.p.cid && /voisona|synthesizer ?v|vocaloid|piapro|ace ?studio|cevio/i.test((tr.inst.p.name || '') + ' ' + (tr.inst.p.path || '')) && !tr.clips.some(c => !c.mute);
 const frzSpan = tr => { const cl = tr.clips.filter(c => !c.mute); return cl.length ? [Math.min(...cl.map(c => c.start)), Math.max(...cl.map(c => c.start + c.len))] : frzSings(tr) ? [0, songEndSec()] : null; };
 function frzSig(tr) {
@@ -11339,7 +11348,8 @@ async function freezeTrack(tr, { quiet = false } = {}) {
         let ok = false;
         for (let k = 0; k < 6 && !ok; k++) {
           const e = vstEnv(vstChs(buf), buf.sampleRate); await new Promise(res => setTimeout(res, 1500 + 1000 * k));
-          if (quiet && (T.playing || REC.on)) throw new Error('playing');
+          while (quiet && (T.playing || REC.on) && !key.stale()) await new Promise(res => setTimeout(res, 500));
+          if (key.stale()) throw new Error('edited meanwhile');
           const b2 = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate }), e2 = vstEnv(vstChs(b2), b2.sampleRate); gone();
           ok = Math.max(...frzPeaks(e2)) > 0.001 && frzSame(e, e2); buf = b2; await frzBreath();
         }
@@ -13072,6 +13082,7 @@ async function natWaRender1(o) {
 { const _ro = renderOffline; NATWA.ro = _ro; renderOffline = function (o) {
   const ex = document.getElementById('exportModal'), isExport = !!(ex && !ex.hidden) && !frzOnlyOf(o.toMaster);
   if (!isExport || !natWaOn() || !(typeof rtAvail === 'function' && rtAvail())) return _ro(o);
+  if (P.tracks.some(t => vstSings(t) && rtOn(t) && !t.mute && !(t.frz && frzState(t) === 'ok'))) return _ro(o); // a voice that is not frozen has to be sung at the pace of playback (vstrt.js)
   return offLocked(async () => {
     const wasRunning = ac && ac.state === 'running';
     FRZ_BYPASS = true; if (wasRunning) { try { await ac.suspend(); } catch (e) {} }
