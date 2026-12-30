@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612310930">
+<meta name="gd-build" content="202612311000">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -8439,7 +8439,23 @@ async function vstSettle(id, p) {
   if (!VST.open.has(id)) return; const r = await vstCall({ op: 'state', id }); if (r && r.ok) VST_BASE.set(id, { rep: r.state, loaded: p.state || '' });
 }
 // the state to keep for what the plug-in reports now (back at its untouched state = the state it was opened with)
-function vstKeepState(id, s) { const b = VST_BASE.get(id); return b && b.rep === s ? b.loaded : s; }
+function vstKeepState(id, s) { const b = VST_BASE.get(id); if (b && b.rep === s) return b.loaded; const t = P.tracks.find(x => x.id === id); return t && t.inst && t.inst.p.state && voiSame(t.inst.p.state, s) ? t.inst.p.state : s; }
+// What VoiSona keeps (1.20, a JUCE value tree): besides the song it holds the view, and that moves along while the song plays (MainPanelStatus.ScrollX).
+// So playing with its window open counted as an edit, and the voice was recorded again for 5 minutes (2026-12-31). -> what it sings, as
+// [without the timing of the phonemes, that timing], or null for anything else
+function voiSong(state) {
+  try {
+    const s = atob(state), u = (i, n) => { let v = 0; for (let k = n - 1; k >= 0; k--) v = v * 256 + s.charCodeAt(i + k); return v; }; let i = 4;
+    const str = () => { const e = s.indexOf('\0', i); if (e < 0) throw 0; const r = s.slice(i, e); i = e + 1; return r; }, num = () => { const n = s.charCodeAt(i++) & 0x7f; if (!(n <= 4)) throw 0; const v = u(i, n); i += n; return v; };
+    const props = () => { for (let n = num(); n > 0; n--) { str(); const z = num(); i += z; } if (i > s.length) throw 0; }, tree = () => { const a = i; str(); props(); for (let n = num(); n > 0; n--) tree(); return s.slice(a, i); };
+    if (str() !== 'StateInformation') return null; props(); let song = '', time = '', n = num(); const kinds = new Set(['VoiceInformation', 'GlobalParameters', 'Song', 'Parameter', 'SignerConfig']), seen = new Set();
+    for (; n > 0; n--) { const a = i, k = str(); if (k !== 'Parameter') { i = a; const t = tree(); if (kinds.has(k)) { song += t; seen.add(k); } continue; }
+      seen.add(k); props(); for (let m = num(); m > 0; m--) { const b = i, c = str(); i = b; const t = tree(); if (c === 'Timing') time += t; else song += t; } }
+    return seen.has('Song') && seen.has('Parameter') ? [song, time] : null;
+  } catch (e) { return null; }
+}
+// does it sing the same with both? (a state that was just loaded comes back without the timing: that is no edit either)
+function voiSame(a, b) { if (a === b) return true; const x = voiSong(a), y = x && voiSong(b); return !!y && x[0] === y[0] && (x[1] === y[1] || !y[1]); }
 async function vstEnsureOpen(tr) { return vstEnsure(tr.id, tr.inst.p); }
 // after the plug-in window was used: pull its settings into the project (undoable, saved with the song)
 async function vstPullState(tr) {
@@ -8481,8 +8497,8 @@ async function vstEdit(tr) {
     r = await vstCall({ op: 'edit', id: tr.id });
   } finally { done(); }
   if (!r.ok) { toast(r.error === 'no editor' ? 'このプラグインには画面がありません' : 'プラグインの画面を開けませんでした: ' + r.error, 4000); return; }
-  VST.editing.add(tr.id); if (vstSings(tr)) syncGraph(); // (it plays live now)
-  toast(vstSings(tr) ? 'プラグインの画面を開きました。開いている間は、直した歌がそのまま鳴ります' : rtOn(tr) ? 'プラグインの画面を開きました。つまみを回すと、再生中の音がすぐ変わります' : 'プラグインの画面を開きました。音を作ったらこの画面に戻ると、曲の音に反映されます', 5000);
+  VST.editing.add(tr.id); if (vstSings(tr)) syncGraph(); // (it runs along now)
+  toast(vstSings(tr) ? 'プラグインの画面を開きました。歌を直してUIDAWに戻ると、直した歌がそのまま鳴ります' : rtOn(tr) ? 'プラグインの画面を開きました。つまみを回すと、再生中の音がすぐ変わります' : 'プラグインの画面を開きました。音を作ったらこの画面に戻ると、曲の音に反映されます', 5000);
 }
 
 // one clip → notes in seconds from the clip's start
@@ -9137,12 +9153,16 @@ function rtLatencyFor(probe, toMaster) {
 }
 // the graph is rebuilt when a track switches between real time and pre-rendered
 { const _gs = graphSig; graphSig = function () { return _gs() + RT_LAT + JSON.stringify(P.tracks.map(t => rtOn(t) ? t.inst.p.cid : 0)); }; }
-const rtNeeded = () => rtAvail() && (P.tracks.some(rtOn) || allFx().some(vstFxOn));
+const rtNeeded = () => rtAvail() && (P.tracks.some(t => rtOn(t) || t.vwin) || allFx().some(vstFxOn));
 { const _bg = buildGraph; buildGraph = function (ctx, o = {}) {
   const G = _bg(ctx, o); G.vstInst = new Map(); G.vstLat = 0;
   if (!rtNeeded() || !wkReady.has(ctx)) return G;
-  const live = isLiveCtx(ctx);
+  const live = isLiveCtx(ctx); G.vstWin = [];
   for (const tr of P.tracks) {
+    if (live && tr.vwin) { // a frozen voice whose window is open (perf.js frzWin): the plug-in runs along, heard only while the song stands still
+      const v = tr.vwin, t = G.tracks.get(tr.id), s = t && rtMake(ctx, 'L:' + tr.id, tr.id, false, () => (P.tracks.find(x => x.id === v.id && x.inst) || v).inst.p, () => vstAutoList(v, 'vp:')); if (!s) continue;
+      try { s.node.disconnect(); } catch (e) {} const g = gn(ctx, T.playing ? 0 : db2g(v.inst.p.vol || 0)); s.node.connect(g); g.connect(t.inp); s.tr = v; G.vstWin.push([g, v]); continue;
+    }
     if (tr.type !== 'midi' || !rtOn(tr)) continue; const t = G.tracks.get(tr.id); if (!t) continue;
     const s = rtMake(ctx, (live ? 'L:' : 'O:') + tr.id, live ? tr.id : 'x-' + tr.id, false, () => tr.inst.p, () => vstAutoList(tr, 'vp:'));
     s.tr = tr; try { s.node.disconnect(); } catch (e) {}
@@ -9161,6 +9181,9 @@ const rtNeeded = () => rtAvail() && (P.tracks.some(rtOn) || allFx().some(vstFxOn
   if (live) rtClickDelay(G.vstLat / ctx.sampleRate);
   return G;
 }; }
+{ const set = on => { if (typeof LG !== 'undefined' && LG && LG.vstWin) for (const [g, v] of LG.vstWin) g.gain.value = on ? 0 : db2g(v.inst.p.vol || 0); };
+  const _pl = play; play = function () { set(true); const r = _pl.apply(this, arguments); set(T.playing); return r; };
+  const _pa = pause; pause = function () { const r = _pa.apply(this, arguments); setTimeout(() => set(T.playing), 400); return r; }; } // (its last blocks of the song are still on the way)
 // the metronome waits for the plug-ins too
 let rtClickD = null;
 function rtClickDelay(sec) { setClickLat('vst', sec); }
@@ -11205,8 +11228,9 @@ let FRZ_EP = 0; const FRZ_TTL = 1500, FRZ_ST = new WeakMap(), frzTouch = () => {
 // ui's PC 14 plug-ins, ~2 GB at the peak; Kontakt, Virtual Pianist and its UJAM helpers never left). Now they wait, silent
 const FRZ_LOAD = new Set();
 // a frozen track that needs nothing of its own now: it plays its copy, or is about to get it
-// The window of a singing synth is open: it plays live, so that it sings in its own window and an edited phrase is heard at once. Between k41 and k45
-// its frozen copy went on playing: the window stayed silent and the song sang the old words (ui, 2026-12-31). The copy is kept for when it is closed
+// The window of a singing synth is open: the plug-in runs along with the song, so its window follows. While nothing in it has changed the song still plays
+// the frozen copy (the live voice loses the first seconds after it was opened: 10 s on ui's PC) and the plug-in is only heard while the song is
+// stopped, for its own play button (vstrt.js, vwin); once it was changed it plays live. Before 2026-12-31 it was not played at all: the window stayed silent
 const frzWin = tr => typeof VST !== 'undefined' && VST.editing.has(tr.id) && vstSings(tr) && rtOn(tr);
 const frzRests = tr => { const s = frzState(tr); return (s === 'ok' || s === 'load') && !frzWaits(tr) && !frzWin(tr); };
 // a freeze that is finished while the song plays (the auto-freeze had started before play was pressed) is taken up at the next
@@ -11240,7 +11264,7 @@ function frzNeeds(tr) { // what is missing for tr to play live, as functions tha
   return out;
 }
 function frzPlays(tr) { // does the live graph play tr's frozen copy?
-  if (frzWin(tr)) { FRZ_HOLD.delete(tr.id); return false; } const s = frzState(tr); if (s === 'ok' || s === 'load') { FRZ_HOLD.delete(tr.id); return !frzWaits(tr); }
+  const s = frzState(tr); if (s === 'ok' || s === 'load') { FRZ_HOLD.delete(tr.id); return !frzWaits(tr); }
   if (s === 'off' || !FRZ.has(tr.id)) { FRZ_HOLD.delete(tr.id); return false; }
   let h = FRZ_HOLD.get(tr.id); if (h && h.done) return false;
   const need = frzNeeds(tr); if (!h) FRZ_HOLD.set(tr.id, h = { at: performance.now(), done: false });
@@ -11267,7 +11291,7 @@ function frzStandIn(tr, f, pre = 'frz:') {
   // each starting on the very sample frame it had in the whole render
   const clips = !f ? [] : f.segs ? f.segs.map((s, i) => clip(pre + tr.id + ':' + i, s.buf, f.from + s.a / s.buf.sampleRate, Math.min(s.buf.length, f.len * s.buf.sampleRate - s.a) / s.buf.sampleRate)).filter(c => c.len > 0)
     : [clip(pre + tr.id, f.buf, f.from, f.len)];
-  return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto, clips };
+  return { ...tr, type: 'audio', inst: null, arp: null, fx: [], auto, clips, vwin: pre === 'frz:' && frzWin(tr) ? tr : null };
 }
 // the buffers a freeze plays from
 const frzBufs = f => !f ? [] : f.segs ? f.segs.map(s => s.buf) : f.buf ? [f.buf] : [];
@@ -11344,7 +11368,7 @@ function frzLiveView(ctx, G) {
   return P.tracks.map(t => { const f = G.frzIds.has(t.id) && FRZ.get(t.id); return (f && frzUsable(ctx, f)) || (!f && G.frzIds.has(t.id) && FRZ_LOAD.has(t.id)) ? frzStandIn(t, f) : t; });
 }
 { const _sa = scheduleAll; scheduleAll = function (ctx, G, from, to, when, out) { return frzWithV(G && G.frzIds ? frzLiveView(ctx, G) : frzView(ctx, G && G.frzOnly), () => _sa(ctx, G, from, to, when, out)); }; }
-{ const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzPlays(t) ? (FRZ.has(t.id) ? 'o' : 'w') : '-').join(''); }; }
+{ const _gs = graphSig; graphSig = function () { return frzWith(null, () => _gs()) + '|frz:' + P.tracks.map(t => frzPlays(t) ? (FRZ.has(t.id) ? (frzWin(t) ? 'v' : 'o') : 'w') : '-').join(''); }; }
 function frzWatch() {
   if (!LG || !LG.frzIds || !(T.playing || FRZ_HOLD.size || FRZ_WAIT.size)) return;
   if (!T.playing) for (const id of [...FRZ_WAIT]) { const t = P.tracks.find(x => x.id === id); if (!t || frzState(t) !== 'ok') FRZ_WAIT.delete(id); } // (edited or unfrozen meanwhile)
@@ -11840,9 +11864,9 @@ setInterval(() => { if (AF.on) afBudget(); }, 60000); setTimeout(afBudget, 20000
 // tracks that were only moved keep their freeze
 function afMoves() { let n = 0; for (const t of P.tracks) { const f = FRZ.get(t.id); if (!f || t.type === 'bus' || FRZ_JOB.has(t.id) || (t.frz && frzState(t) === 'ok') || afActive(t) || !frzMove(t)) continue; if (!t.frz) t.frz = t.frzA = true; n++; } if (n) { frzTouch(); syncGraph(); renderHeads(); UI.dirty = true; } return n; }
 // in use right now: a plug-in window is open (its knobs change the sound without changing the song), recording, focus
-// (a synth that sings plays live too while its window is open, but keeps its freeze: perf.js frzWin)
-function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
-function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
+// (a synth that sings is the exception: it keeps its freeze and runs along: perf.js frzWin. Changed in its window it is recorded again after 45 s without another change)
+function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) && !vstSings(t) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
+function afBusyUser(t) { return frzWin(t) ? afActive(t) || performance.now() - AF.lastEdit < 45000 : t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
 const afPlugs = t => typeof rtOn === 'function' ? (rtOn(t) ? 1 : 0) + t.fx.filter(vstFxOn).length : 0;
 function afCandidates() {
   const l = P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && frzSpan(t) && !afBusyUser(t)
@@ -11898,7 +11922,7 @@ async function afForExport(say) {
   for (let k = 0; k < 100 && FRZ_LOAD.size; k++) await new Promise(r => setTimeout(r, 200));
   afMoves(); if (say && (await voxOpen()).length) { say('VoiSonaの歌の確認'); for (let k = 0; k < 4 && await voxCheck(false); k++); }
   for (const t of [...P.tracks]) {
-    if (t.type !== 'midi' || t.mute || !rtOn(t) || (afActive(t) && !frzWin(t)) || !(t.clips.some(c => c.notes && c.notes.length && !c.mute) || frzSings(t))) continue;
+    if (t.type !== 'midi' || t.mute || !rtOn(t) || afActive(t) || !(t.clips.some(c => c.notes && c.notes.length && !c.mute) || frzSings(t))) continue;
     if (FRZ_JOB.has(t.id)) await FRZ_JOB.get(t.id).catch(() => {});
     const redo = afRedo(t); if (frzState(t) === 'ok' && !redo) continue; if (redo) afRedone(t, FRZ.get(t.id).sig);
     const sp = frzSpan(t), secs = sp[1] - sp[0] + 3; if (!redo && !frzSings(t) && !afRoom(secs * ac.sampleRate * 8)) continue;
@@ -11912,7 +11936,7 @@ setInterval(() => { afStep().catch(e => console.warn('auto-freeze', e)); }, 1500
 // opening its plug-in window (or recording on it): it plays live right away. Editing it does that by itself (the freeze goes stale)
 setInterval(() => {
   if (!AF.on) return;
-  for (const t of P.tracks) if (t.frzA && afActive(t) && !(frzWin(t) && !t.fx.some(f => VST.editing.has('f-' + f.id)))) { delete t.frzA; FRZ.delete(t.id); frzDropSrc(t.id); delete t.frz; syncGraph(); renderHeads(); UI.dirty = true; }
+  for (const t of P.tracks) if (t.frzA && afActive(t)) { delete t.frzA; FRZ.delete(t.id); frzDropSrc(t.id); delete t.frz; syncGraph(); renderHeads(); UI.dirty = true; }
 }, 300);
 function setAutoFreeze(on) {
   AF.on = !!on; try { localStorage.setItem('gdaw:autofrz', on ? '1' : '0'); } catch (e) {}
@@ -12026,7 +12050,7 @@ async function voxSing(list, quiet, check = false) { // check: the takes that we
   } finally { for (const v of [...V]) drop(v); libStatus(''); }
 }
 // takes that were sung only once and not compared yet
-async function voxOpen() { const l = []; for (const t of P.tracks) if (frzSings(t) && rtOn(t) && !t.mute && !frzWin(t)) { const m = await idbGet('vox:m:' + t.id).catch(() => null); if (m && m.env && m.sig === voxSig(t) && m.sr === ac.sampleRate) l.push(t); } return l; }
+async function voxOpen() { const l = []; for (const t of P.tracks) if (frzSings(t) && rtOn(t) && !t.mute) { const m = await idbGet('vox:m:' + t.id).catch(() => null); if (m && m.env && m.sig === voxSig(t) && m.sr === ac.sampleRate) l.push(t); } return l; }
 // compares them with another pass; a take with a lost word is replaced and its freeze made again
 async function voxCheck(quiet = true) {
   if (VOX.job || !rtAvail()) return 0; const l = await voxOpen(); if (!l.length || VOX.job) return 0; const max = await voxMany(); if (VOX.job) return 0;
@@ -13476,7 +13500,7 @@ function sgFrzSilent(tr, pos) {
 // a repair starts playback again from the graph up. That may not happen while a voice sings live (it needs seconds to find its place again), and
 // a freeze is not thrown away while the song plays: the track would play its plug-in live, on top of everything else. Both wait for the stop
 const SG_LATER = new Map(); // track id -> 'graph' | 'freeze'
-function sgSinging() { return P.tracks.some(t => vstSings(t) && !t.mute && rtOn(t) && (frzWin(t) || !(t.frz && frzState(t) === 'ok'))); }
+function sgSinging() { return P.tracks.some(t => vstSings(t) && !t.mute && rtOn(t) && !(t.frz && frzState(t) === 'ok')); }
 { const _pa = pause; pause = function () { const was = T.playing, r = _pa.apply(this, arguments); if (was && SG_LATER.size) setTimeout(sgNow, 300); return r; }; }
 function sgNow() {
   if (T.playing || !SG_LATER.size) return; const l = [...SG_LATER]; SG_LATER.clear(); rebuildLive();
