@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612302330">
+<meta name="gd-build" content="202612310030">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -11369,7 +11369,14 @@ async function freezeTrack(tr, { quiet = false } = {}) {
     // render used to leave the live track at 0 dB (louder) and unmuted for as long as it took
     const au = {}; for (const k in tr.auto || {}) if (!autoOfMix(k)) au[k] = tr.auto[k];
     const view = new Map([[tr.id, { ...tr, vol: 0, pan: 0, mute: false, solo: false, auto: au }]]);
-    for (const t of P.tracks) if (keys.has(t.id)) view.set(t.id, { ...t, mute: false });
+    // a key track that is frozen itself plays its frozen copy here, as it does in playback. Its plug-ins used to be opened, warmed up and run along
+    // for every track that ducks to it (9 s to start and most of the work, for a sampled piano that only pressed two other tracks down)
+    const keySrc = [];
+    for (const t of P.tracks) if (keys.has(t.id) && t !== tr) {
+      let f = null; if (frzState(t) === 'ok') { f = FRZ.get(t.id); if (!frzUsable(null, f) || frzBufs(f).some(b => b._gdGone)) f = await vstFrzCopy(t, ac.sampleRate); }
+      if (!f || f.sig !== frzSig(t)) { view.set(t.id, { ...t, mute: false }); continue; }
+      const w = frzStandIn(t, f, 'frzk:' + tr.id + ':'); keySrc.push(...w.clips.map(c => c.src)); view.set(t.id, { ...w, mute: false });
+    }
     let buf, cuts = 0, take = null;
     if (frzSings(tr) && typeof voxTake === 'function' && (take = await voxTake(tr, quiet))) { // the voice is there already: only the effects are rendered
       const id = 'vox:' + tr.id; SRC.set(id, { id, name: tr.name, bytes: null, buf: take, rev: null, peaks: null });
@@ -11396,19 +11403,21 @@ async function freezeTrack(tr, { quiet = false } = {}) {
         if (!ok) throw new Error('the voice did not come out the same twice (or is silent)');
       }
       if (vn) {
-        let last = frzFlaws(buf, vn); cuts = last.length;
+        let last = frzFlaws(buf, vn); cuts = last.length; const all = [[buf, last]];
         for (let k = 0; cuts && k < 4; k++) {
           console.warn('freeze: held notes cut short at', last.map(t => (from + t).toFixed(2)).join(', '), 's, rendering again', tr.name);
           for (const c of tr.clips) if (c.notes) { const vk = vstKey(tr, c); VST.bufs.delete(vk); VST.retry.set(vk, 1); }
-          await new Promise(res => setTimeout(res, 2000 << k));
+          await new Promise(res => setTimeout(res, 1000 << k));
           if (quiet && (T.playing || REC.on)) break; // (not while the song plays: the rest is done later)
           const b2 = await renderOffline({ from, to, tail, mix: false, toMaster: key, masterFx: false, sr: ac.sampleRate }), c2 = frzFlaws(b2, vn); gone();
           const same = c2.length === last.length && c2.every((t, i) => t === last[i]); last = c2;
           if (c2.length < cuts) { buf = b2; if (!quiet) toast(`「${tr.name}」の音切れを見つけたので、フリーズを作り直しました`, 4000); cuts = c2.length; }
           if (same) { cuts = 0; break; }
+          // cuts that came back in every render (three of them at least) are the sound itself; the others are filled in from a render that has those notes whole
+          all.push([b2, c2]); const m = (all.length > 2 || !c2.some(t => all[0][1].some(u => Math.abs(u - t) < 0.03))) && frzMend(all, vn); if (m) { buf = m; cuts = 0; break; }
         }
       }
-    } finally { FRZ_VIEWS.delete(key); if (take) SRC.delete('vox:' + tr.id); }
+    } finally { FRZ_VIEWS.delete(key); for (const id of keySrc) SRC.delete(id); if (take) SRC.delete('vox:' + tr.id); }
     await frzBreath(); let end = buf.length; const th = db2g(-90);
     outer: for (; end > 1; end--) for (let ch = 0; ch < buf.numberOfChannels; ch++) if (Math.abs(buf.getChannelData(ch)[end - 1]) > th) break outer;
     const len = Math.max(to - from, Math.min(buf.duration, end / buf.sampleRate + 0.05));
@@ -11430,6 +11439,33 @@ async function freezeTrack(tr, { quiet = false } = {}) {
 // loudest level per second; do two renders sing the same phrases? (every second within 3 dB, or both quiet)
 const frzPeaks = e => { const o = []; for (let i = 0; i < e.length; i += 100) { let m = 0; for (let k = i; k < Math.min(e.length, i + 100); k++) if (e[k] > m) m = e[k]; o.push(m); } return o; };
 const frzSame = (a, b) => { const p = frzPeaks(a), q = frzPeaks(b); return p.length === q.length && p.every((x, i) => Math.max(x, q[i]) < 0.003 || Math.max(x, q[i]) / Math.max(1e-9, Math.min(x, q[i])) < 1.42); };
+// Several renders of one track, each [buffer, its cut notes]: the best of them with its cut notes taken over from another one, joined where both
+// sound the same (within 1 dB and in step, or next to silent). null when that cannot be done everywhere: then the whole track is rendered again.
+// (ui's VOGUE piano: every render of the 2 minutes had a few cuts, each time at other notes, so none of five was ever good enough: 6 minutes)
+function frzMend(all, notes) { const n = l => l.filter(t => !all.every(([, m]) => m.some(x => Math.abs(x - t) < 0.03))).length; for (const b of [...all].sort((a, b) => n(a[1]) - n(b[1]))) { const m = frzMendOn(b, all, notes); if (m) return m; } return null; }
+function frzMendOn([base, bl], all, notes) {
+  const near = (l, t) => l.some(x => Math.abs(x - t) < 0.03), own = t => all.every(([, l]) => near(l, t)), left = l => l.filter(t => !own(t));
+  const bad = left(bl).sort((a, b) => a - b); if (!bad.length) return base;
+  const sr = base.sampleRate, F = Math.round(sr * 0.01), env = new Map(all.map(([b]) => [b, vstEnv(vstChs(b), sr)])), e0 = env.get(base), out = vstChs(base).map(d => d.slice()), n = base.length;
+  const joins = (x, f, w) => { // may the two renders be joined at the 10 ms frame f?
+    const e1 = env.get(x); let p = 0, q = 0; for (let k = -2; k <= 4; k++) { p = Math.max(p, e0[f + k] || 0); q = Math.max(q, e1[f + k] || 0); } if (Math.max(p, q) < 0.0008) return true; if (Math.max(p, q) > Math.min(p, q) * (w ? 1.122 : 1.02)) return false;
+    let ab = 0, aa = 0, bb = 0; for (let c = 0; c < out.length; c++) { const a = base.getChannelData(c), b = x.getChannelData(c); for (let i = f * F, z = Math.min(n, i + 4 * F); i < z; i++) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; } } return ab > (w ? 0.9 : 0.998) * Math.sqrt(aa * bb); };
+  let done = -1;
+  for (const t of bad) {
+    if (t < done) continue; let ok = false;
+    for (const [x, xl] of all) {
+      if (x === base || x.length !== n) continue; let d = 0; for (const u of bad) if (u > t - 0.01 && u < t + d + 0.3) d = Math.max(d, u - t + Math.max(0, ...notes.filter(m => Math.abs(m[0] - u) < 0.03).map(m => m[1]))); if (!(d > 0)) continue; // (cut notes right after one another: in one go)
+      const a1 = Math.floor((t - 0.03) * 100), lo = Math.max(0, a1 - 100, Math.ceil(done * 100)), z0 = Math.ceil((t + d) * 100), top = Math.floor(n / F) - 5, hi = Math.min(top, z0 + 600);
+      const whole = (a, z) => !left(xl).some(u => u + 0.15 < z / 100 && Math.max(...notes.filter(m => Math.abs(m[0] - u) < 0.03).map(m => m[0] + m[1] + 0.3)) > a / 100); // (not cut in the other one itself)
+      let a = -1, z = -1; for (const w of [0, 1]) { if (a < 0) for (let f = a1; f >= lo; f--) if (f <= 0 || joins(x, f, w)) { a = Math.max(0, f); break; } if (z < 0) for (let f = z0; f <= hi; f++) if (f >= top || joins(x, f, w)) { if (a >= 0 && !whole(a, f)) break; z = f; break; } }
+      if (a1 < 0) a = 0; if (a < 0 || z < 0 || !whole(a, z)) continue;
+      const i0 = Math.max(0, a * F), i1 = Math.min(n, z * F), R = 2 * F; for (let c = 0; c < out.length; c++) { const s = x.getChannelData(c), o = out[c]; for (let i = i0; i < i1 + R && i < n; i++) { const g = i0 && i < i0 + R ? (i - i0) / R : i >= i1 ? 1 - (i - i1) / R : 1; o[i] = o[i] * (1 - g) + s[i] * g; } }
+      done = z / 100 + 0.03; ok = true; break;
+    }
+    if (!ok) return null;
+  }
+  const b = new AudioBuffer({ numberOfChannels: out.length, length: n, sampleRate: sr }); out.forEach((d, c) => b.copyToChannel(d, c)); return frzFlaws(b, notes).every(own) ? b : null;
+}
 const frzFlaws = (b, notes) => [...vstVoiceCuts(b, notes), ...vstMissed(b, notes)];
 // a VST instrument track's notes as [t, d] from the freeze's start (null for other tracks)
 function frzVstNotes(tr, from) {
@@ -11804,10 +11840,13 @@ function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.
 function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
 const afPlugs = t => typeof rtOn === 'function' ? (rtOn(t) ? 1 : 0) + t.fx.filter(vstFxOn).length : 0;
 function afCandidates() {
-  return P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && frzSpan(t) && !afBusyUser(t)
+  const l = P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && frzSpan(t) && !afBusyUser(t)
     && !(t.type === 'audio' && !t.fx.some(f => f.on !== false)) // plain audio is already light
     && ((!t.frz) || (t.frzA && frzState(t) === 'stale') || afRedo(t)))
     .sort((a, b) => vstSings(a) - vstSings(b) || afPlugs(b) - afPlugs(a)); // a voice takes minutes (it is sung at the pace of playback): the others first, and of those the ones with the most plug-ins (they weigh most in playback)
+  // a track that others duck to comes before them: they then play its frozen copy instead of running it along
+  const out = [], put = t => { if (out.includes(t)) return; if (!vstSings(t)) for (const f of t.fx) { const k = f.p && f.p.key && f.p.key !== t.id && l.find(x => x.id === f.p.key); if (k && !vstSings(k) && !k.fx.some(g => g.p && g.p.key === t.id)) { l.splice(l.indexOf(k), 1); put(k); } } out.push(t); };
+  while (l.length) put(l.shift()); return out;
 }
 // a freeze with notes cut short (a sample plug-in could not keep up, e.g. while the whole song was loading) is made again, at most 3 times
 const AF_REDO = new Map(); // track id + signature -> { n, at }
