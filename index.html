@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612302200">
+<meta name="gd-build" content="202612302330">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -11802,11 +11802,12 @@ function afMoves() { let n = 0; for (const t of P.tracks) { const f = FRZ.get(t.
 // It is frozen like the others and goes live as soon as something in it was changed)
 function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) && !vstSings(t) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
 function afBusyUser(t) { return t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
+const afPlugs = t => typeof rtOn === 'function' ? (rtOn(t) ? 1 : 0) + t.fx.filter(vstFxOn).length : 0;
 function afCandidates() {
   return P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && frzSpan(t) && !afBusyUser(t)
     && !(t.type === 'audio' && !t.fx.some(f => f.on !== false)) // plain audio is already light
     && ((!t.frz) || (t.frzA && frzState(t) === 'stale') || afRedo(t)))
-    .sort((a, b) => vstSings(a) - vstSings(b)); // a voice takes minutes (it is sung at the pace of playback): the others first
+    .sort((a, b) => vstSings(a) - vstSings(b) || afPlugs(b) - afPlugs(a)); // a voice takes minutes (it is sung at the pace of playback): the others first, and of those the ones with the most plug-ins (they weigh most in playback)
 }
 // a freeze with notes cut short (a sample plug-in could not keep up, e.g. while the whole song was loading) is made again, at most 3 times
 const AF_REDO = new Map(); // track id + signature -> { n, at }
@@ -13227,14 +13228,17 @@ async function natWaRender1(o) {
     libStatus('新しいエンジン：VSTの準備中…');
     for (const s of streams) if (!(await rtStart(s))) throw new Error('VSTを開けませんでした（' + (VST.errs.get(s.id) || s.params().name || '') + '）');
     libStatus('新しいエンジン：書き出しの準備中…'); live = await natWaLive(rc); const { files, bufs, curves } = natWaFiles(rc, live);
-    const job = { sr, len: total, ops, bufs, curves };
+    const job = { sr, len: total, ops, bufs, curves }, bg = frzOnlyOf(toMaster) && toMaster.quiet ? toMaster : null; if (frzOnlyOf(toMaster)) job.threads = 0; // (one track is one chain: more threads only wait)
     let r = await vstCall({ op: 'eng', cmd: 'wa', plan: JSON.stringify(job), files, args: [total] }); if (!r.ok) throw new Error(r.error);
-    let st;
+    let st, held = false;
     for (;;) {
-      await new Promise(res => setTimeout(res, 150));
-      r = await vstCall({ op: 'eng', cmd: 'status' }); if (!r.ok) throw new Error(r.error); st = r.o;
+      await new Promise(res => setTimeout(res, bg ? 60 : 150));
+      // a freeze stands still while the song plays, and is given up when its track was changed meanwhile
+      if (bg && bg.stale()) { bg.gone = true; for (let k = 0; k < 200; k++) { r = await vstCall({ op: 'eng', cmd: 'status', args: [-1] }); if (!r.ok || r.o.state !== 1 && r.o.state !== 0) break; await new Promise(res => setTimeout(res, 50)); } return new AudioBuffer({ length: 1, numberOfChannels: 2, sampleRate: sr }); }
+      if (bg) held = (T.playing || REC.on) && !OFF_WAIT;
+      r = await vstCall({ op: 'eng', cmd: 'status', args: bg ? [held ? 1 : 0] : [] }); if (!r.ok) throw new Error(r.error); st = r.o;
       if (st.state !== 1) break;
-      libStatus(`新しいエンジンで書き出し中… ${Math.round(st.prog * 100)}%`);
+      libStatus(held ? '' : bg ? `フリーズしています… ${Math.round(st.prog * 100)}%` : `新しいエンジンで書き出し中… ${Math.round(st.prog * 100)}%`);
     }
     if (st.state !== 2) throw new Error(st.err || 'failed');
     if (st.fails) throw new Error('VSTが ' + st.fails + ' ブロック処理できませんでした');
@@ -13259,6 +13263,21 @@ async function natWaRender1(o) {
     catch (e) { console.warn('engine export', e); toast('新しいエンジンでは書き出せなかったので、今までの方法で書き出します（' + e.message + '）', 7000); }
     finally { FRZ_BYPASS = false; if (wasRunning) { try { await ac.resume(); } catch (e) {} } }
     return null;
+  }).then(b => b || _ro(o));
+}; }
+// a track's freeze goes the same way. In Chrome's offline renderer every block of a plug-in (1024 samples) is a stop of the renderer and a trip through this
+// page to the helper and back, about 6000 of them for a song: that, not the plug-in, was most of the time a freeze took. The engine calls the
+// plug-in in place. A voice that sings live keeps the paced way (vstrt.js); its recorded take (vox.js) is an ordinary sound here
+NATWA.frz = true; NATWA.frzLog = [];
+{ const _ro = renderOffline; renderOffline = function (o) {
+  const only = frzOnlyOf(o.toMaster);
+  if (!only || !NATWA.frz || !natWaOn() || !(typeof rtAvail === 'function' && rtAvail()) || [...only.values()].some(t => vstSings(t)) || !(NATWA.frz === 'all' || [...only.values()].some(t => rtOn(t) || t.fx.some(vstFxOn)))) return _ro(o); // (without plug-ins there is nothing to gain)
+  return offLocked(async () => {
+    const key = o.toMaster, t0 = performance.now();
+    if (key.quiet) while ((T.playing || REC.on) && !OFF_WAIT && !key.stale()) await new Promise(r => setTimeout(r, 250));
+    if (key.quiet && key.stale()) { key.gone = true; return new AudioBuffer({ length: 1, numberOfChannels: 2, sampleRate: o.sr }); }
+    try { const b = await natWaRender(o); NATWA.frzLog.push([[...only.values()][0].name, Math.round(performance.now() - t0)]); if (NATWA.frzLog.length > 60) NATWA.frzLog.shift(); return b; }
+    catch (e) { console.warn('engine freeze', e); return null; }
   }).then(b => b || _ro(o));
 }; }
 // NATWA.cmp(): the whole song exported both ways (no file is written); per-second difference and the worst sample
