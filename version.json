@@ -1,8 +1,8 @@
 {
- "build": 202612311000,
- "sha256": "a873b4e97bd03c03b80ec158c0085429ce33d66dceec346e39d3027dc7f7392d",
+ "build": 202612311100,
+ "sha256": "90a49d1ac9e9b61d730ca225d9f282f8b86ab18febaad0e49ce215538f3d678b",
  "shell": 2,
- "note": "VoiSonaの画面を開いて再生しても歌が抜けない（変えていない間は録った歌が鳴り、画面は一緒に動く）。画面を開いて閉じただけでは録り直さない",
+ "note": "VoiSonaの歌を直したあと、そのトラックを選んだままでも45秒たてば録り直しが始まる",
  "files": [
   {
    "p": "vital-presets/GD Aqua Wub Chords.vital",

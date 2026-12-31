@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="gd-build" content="202612311000">
+<meta name="gd-build" content="202612311100">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UIDAW</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -11864,9 +11864,9 @@ setInterval(() => { if (AF.on) afBudget(); }, 60000); setTimeout(afBudget, 20000
 // tracks that were only moved keep their freeze
 function afMoves() { let n = 0; for (const t of P.tracks) { const f = FRZ.get(t.id); if (!f || t.type === 'bus' || FRZ_JOB.has(t.id) || (t.frz && frzState(t) === 'ok') || afActive(t) || !frzMove(t)) continue; if (!t.frz) t.frz = t.frzA = true; n++; } if (n) { frzTouch(); syncGraph(); renderHeads(); UI.dirty = true; } return n; }
 // in use right now: a plug-in window is open (its knobs change the sound without changing the song), recording, focus
-// (a synth that sings is the exception: it keeps its freeze and runs along: perf.js frzWin. Changed in its window it is recorded again after 45 s without another change)
+// (a synth that sings is the exception: it keeps its freeze and runs along: perf.js frzWin. Changed in its window it is recorded again after 45 s without another change, also when its track is still the selected one after the window was closed)
 function afActive(t) { return (typeof VST !== 'undefined' && (VST.editing.has(t.id) && !vstSings(t) || t.fx.some(f => VST.editing.has('f-' + f.id)))) || (REC.on && REC.tr === t) || P.focus === t.id; }
-function afBusyUser(t) { return frzWin(t) ? afActive(t) || performance.now() - AF.lastEdit < 45000 : t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
+function afBusyUser(t) { return frzWin(t) || (vstSings(t) && !t.clips.some(c => c.notes)) ? afActive(t) || performance.now() - AF.lastEdit < 45000 : t.id === UI.selTrack || afActive(t); } // the selected track is not frozen anew (you are probably about to change it)
 const afPlugs = t => typeof rtOn === 'function' ? (rtOn(t) ? 1 : 0) + t.fx.filter(vstFxOn).length : 0;
 function afCandidates() {
   const l = P.tracks.filter(t => (t.type === 'midi' || t.type === 'audio') && !t.mute && frzSpan(t) && !afBusyUser(t)
